@@ -286,11 +286,6 @@ QUERY_META: dict[str, str] = {
     "spec_stem": "spec_stem",
 }
 
-# The facets a reliability or prevalence breakdown is cut by. A subset of QUERY_META: role
-# and topic are free-form per programme and would slice to n=1, and `format` describes the
-# answer's shape rather than what was asked.
-QUERY_FACETS = ("intent", "query_task", "difficulty")
-
 
 def query_metadata(corpus_dir: Path) -> dict[str, dict[str, dict]]:
     """task -> export text -> that query's curated record, the annotation->query join.
@@ -513,50 +508,6 @@ def keep_calibration_rows(frame: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         return frame.iloc[0:0]
     return frame[frame["calibration"].astype(bool)]
-
-
-def iaa_universe(frame: pd.DataFrame, task: str) -> pd.DataFrame:
-    """The exact row population every published IAA number describes.
-
-    Mirrors pragmata's ``iaa_runner._filter_rows``: calibration rows, submitted responses
-    only (a discarded response is an abstention with no labels to agree on). Adds an
-    ``item_key`` column built the way ``iaa_runner._item_key`` builds it — the composite
-    ``record_uuid:chunk_id`` for retrieval, bare ``record_uuid`` otherwise — so a count
-    over this frame reproduces the ``n_items`` in that programme's ``iaa/report.json``.
-
-    Getting the retrieval key wrong is the trap: grouping on ``record_uuid`` alone treats
-    a whole panel as one item and quietly undercounts, because retrieval fans one record
-    out into a row per chunk.
-
-    Raises on a duplicate (item, annotator) pair. Two responses from one annotator on one
-    item would let a single person's label be counted twice and read as agreement.
-    """
-    rows = submitted(keep_calibration_rows(frame))
-    if rows.empty:
-        return rows.assign(item_key=pd.Series(dtype=str))
-    keys = ITEM_KEYS[task]
-    rows = rows.copy()
-    rows["item_key"] = rows[list(keys)].astype(str).agg(":".join, axis=1)
-    duplicated = rows.duplicated(["item_key", "annotator_id"]).sum()
-    if duplicated:
-        raise SystemExit(
-            f"{duplicated} duplicate (item, annotator) pair(s) in the {task} calibration "
-            f"rows; one annotator's label would be counted twice as agreement."
-        )
-    return rows
-
-
-def multi_annotator_items(rows: pd.DataFrame) -> pd.DataFrame:
-    """Keep only items at least two annotators responded to.
-
-    An item one person saw carries no agreement information. Kept separate from
-    ``iaa_universe`` because ``n_items`` in the IAA report counts the full universe,
-    so the two populations must stay distinguishable.
-    """
-    if rows.empty:
-        return rows
-    shared = rows.groupby("item_key")["annotator_id"].transform("nunique") >= 2
-    return rows[shared]
 
 
 def drop_calibration_queries(frame: pd.DataFrame) -> pd.DataFrame:
