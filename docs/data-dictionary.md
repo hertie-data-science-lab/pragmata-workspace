@@ -127,6 +127,91 @@ The full rules are the annotation protocol; these are the column names the expor
 
 **What the intervals do and do not cover**, and what `n` has to be read beside, is in [Report deliverables](report-deliverables.md#metric-estimates-eval_metric_estimatescsv).
 
+## `annotation_query_join.csv`
+
+- **Purpose:** connect an annotated record back to the query that produced it. The exports carry the query *text* but no `query_id`, so without this nothing downstream can say which querygen scenario an annotation belongs to.
+- **Grain:** one row per (programme, task, `record_uuid`), over submitted responses.
+
+| Column | Definition |
+|---|---|
+| `programme`, `task` | Which export the record came from. |
+| `record_uuid` | The record's identifier in the export. For retrieval it names the *query* (its whole panel), so this file is query grain in all three tasks. |
+| `query_id` | The curated corpus identifier this record resolves to, e.g. `gesundheit_q464`. |
+| `language`, `role`, `topic`, `intent`, `difficulty`, `format`, `spec_stem` | Per-query metadata from the querygen spec, carried through unchanged. Same definitions as in `retrieval_manifest.csv`. |
+| `query_task` | The querygen spec's own `task` - what the query asks for (e.g. "identify gaps or limitations in the literature"). Renamed to end the collision with `task`. |
+| `n_responses`, `n_annotators` | Submitted responses this record drew, and from how many distinct people. |
+| `calibration` | True only where *every* row of the record is calibration. A retrieval panel can mix production and calibration chunks, and calling such a record calibration would overstate the overlapped set. |
+
+**Caveats.**
+
+- **The join key is text, not an id.** Retrieval and generation join on the query; grounding joins on the *answer*, because a grounding row carries no query column at all. Every key was verified unique within its task before joining - a duplicate would attach one query's metadata to another query's annotations, and the script exits rather than proceed.
+- The join is exact-match and complete for the pinned freeze: 464 retrieval, 447 grounding and 713 generation records all resolve. An unmatched row is treated as an error, not a blank, because it means the export tree and the corpus pin describe different runs.
+
+## `reliability_by_query_facet.csv`
+
+- **Purpose:** does agreement depend on what the query asked for?
+- **Grain:** one row per (facet value, task, label), over calibration items with at least two annotators, **pooled across programmes**.
+
+| Column | Definition |
+|---|---|
+| `facet` | Which cut: `intent`, `query_task` or `difficulty`. |
+| `facet_value` | The value within that facet. |
+| `task`, `label` | The label the agreement figure describes. |
+| `n_items` | Calibration items in the cell. **Read every other column beside this one.** |
+| `n_annotators` | Distinct annotators contributing to the cell. |
+| `pct_agreement` | Percentage agreement, computed by pragmata's own `percentage_agreement`. |
+| `alpha` | Krippendorff's alpha, **blank below the `alpha_floor` recorded in the provenance** (default 10 items). |
+
+**Caveats.**
+
+- **Small cells.** Calibration is ~30 items per programme x task; cut across 16 intents, most cells hold one or two items. Alpha is suppressed below the floor rather than written and over-read; percentage agreement is always written because it degrades honestly at small n. A cell at `n_items = 1` reading `pct_agreement = 1.0` says nothing.
+- **Pooled across programmes deliberately.** Per programme every cell would be undefined. Pooling is what makes the cut answerable, at the cost of blending programme effects into the facet estimate.
+- The item population is exactly the one the published per-programme alphas in `iaa/report.json` describe, and the same functions compute it, so a facet figure and a programme figure are comparable.
+
+## `label_rates_by_query_facet.csv`
+
+- **Purpose:** does *outcome* depend on what the query asked for? The higher-powered companion to the reliability cut, and the one to lead with.
+- **Grain:** one row per (facet value, task, label), over **every** submitted response - production included - pooled across programmes.
+
+| Column | Definition |
+|---|---|
+| `facet`, `facet_value` | As above. |
+| `task`, `label` | The label the rate describes. |
+| `n_responses` | Submitted responses in the cell that recorded this label. |
+| `n_true` | How many were True. |
+| `rate_true` | `n_true / n_responses`. |
+
+**Caveats.**
+
+- **Response grain, not item grain.** This is "how often did an annotator mark this label true", not "how often was the consolidated item true". It does not pass through majority consolidation, so a record with three annotators contributes three times.
+- Because it uses production records too, its denominators are 1924 / 674 / 2075 responses rather than the calibration subset's ~200 - which is why a difference here can be read as a signal where the same difference in the reliability file cannot.
+
+## `calibration_examples.csv`
+
+- **Purpose:** an appendix exhibit - real calibration items with every annotator's labels side by side, showing what the agreement figures were computed over. Not a measurement.
+- **Grain:** one row per (example, annotator). `calibration-examples.md` renders the same items with their text.
+
+| Column | Definition |
+|---|---|
+| `programme`, `task` | The cell the example was drawn from. |
+| `agreement_class` | `agreement` (all annotators gave the same value for every label) or `disagreement` (they differed on at least one). |
+| `example_rank` | 1-based within the cell *and* the class, so "disagreement example 2" is a stable reference. |
+| `record_uuid`, `chunk_id` | The item. `chunk_id` is filled for retrieval only, where the item is one chunk of a panel. |
+| `query_id`, `intent`, `query_task`, `difficulty` | Query metadata, from the same join as `annotation_query_join.csv`. |
+| `n_annotators` | Annotators who responded to this item. |
+| `n_split_labels`, `split_labels` | How many labels they differed on, and which. Empty for an agreement example. |
+| `annotator_label` | `A`, `B`, `C` - assigned from the sorted annotator UUIDs and **stable within a programme and task**, so one annotator can be followed down the appendix. |
+| `annotator_id` | The pseudonymous UUID. |
+| *label columns* | The union of all three tasks' labels; only the row's own task's labels are filled. |
+| `query`, `chunk`, `answer`, `context_set` | The text the annotator saw. Only the pair the task uses is filled (retrieval: query + chunk; grounding: answer + context_set; generation: query + answer). |
+| `notes` | The annotator's free text, verbatim. |
+
+**Caveats.**
+
+- **Selection is deterministic, not random** - a re-run of the same freeze reproduces the same exhibit. Agreement examples are the first *n* by item key. Disagreement examples span the range instead: the least-split item and the most-split one, so a marginal call sits beside a stark one rather than two of the same kind.
+- **Not every cell can supply both.** Three generation cells cannot; `calibration-examples.md` opens by naming them. They are reported as empty rather than omitted.
+- These are illustrations. Two items chosen to span a range are not a sample, and nothing should be estimated from this file.
+
 ## `retrieval_manifest.csv`
 
 - **Purpose:** what the retriever returned per query - the join key for the fairness audit.
@@ -149,7 +234,7 @@ The full rules are the annotation protocol; these are the column names the expor
 **Caveats.**
 
 - The source is the curated corpus, a superset of what was annotated - 464 of 1143 queries have at least one annotated chunk in their retrieval panel (`panel_started`).
-- `panel_started` and `n_chunks_annotated` are the only columns here derived from annotation state; every other column comes from the curated corpus. They exist because the join that would reproduce them is not available from this bundle: the exports carry no `query_id`, only `record_uuid`, and this file carries no query text. (TODO-DEFERRED - fix this in pragmata)
+- `panel_started` and `n_chunks_annotated` are the only columns here derived from annotation state; every other column comes from the curated corpus. They exist because this file carries no query text and the exports carry no `query_id`, so the two cannot be joined from this file alone. `annotation_query_join.csv` now resolves that mapping - `record_uuid` -> `query_id` - for all three tasks; joining it here is the general route to any annotation-side cut of the manifest. (The underlying fix, having pragmata's export write `query_id`, is still deferred.)
 
 **How to join this file**, and the row fan-out that makes a naive join wrong, is in [Report deliverables](report-deliverables.md#the-retrieval-manifest).
 

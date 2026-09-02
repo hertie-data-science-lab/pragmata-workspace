@@ -42,6 +42,12 @@
 # configs/eval/freeze.conf, which `make annotation-freeze` writes. See
 # docs/data-dictionary.md for what the columns mean.
 #
+# Eval appendix material (same freeze, deliberately outside `eval-deliverables` - these
+# illustrate and cut the deliverables rather than being one, so they stay out of the
+# pinned canonical set unless a refresh deliberately adopts them):
+#   make eval-query-join                   # annotations -> query_id + facets, and the by-facet cuts
+#   make eval-calibration-examples         # worked agreement / disagreement calibration items
+#
 # Eval training (the synthetic evaluators; the training extra is not in uv.lock - GPU host):
 #   make eval-train-inputs                 # pool the frozen export -> data/eval-inputs/training/
 #   make eval-train-seqlen                 # diagnostic: sequence-length truncation per task
@@ -112,6 +118,7 @@ PIPELINE_ARGS := $(if $(ONLY),--only $(ONLY),) $(if $(FROM),--from $(FROM),) \
         annotation-report-plots \
         eval-deliverables eval-annotation-tables eval-retrieval-manifest \
         eval-score-human eval-catalog \
+        eval-query-join eval-calibration-examples \
         eval-train-inputs eval-train-seqlen eval-train \
         eval-predict-inputs eval-predict eval-score-synthetic \
         eval-model-metrics eval-model-calibration \
@@ -210,6 +217,12 @@ eval-annotation-tables: ## Eval: frozen export + pinned log snapshot -> annotati
 
 eval-retrieval-manifest: ## Eval: curated corpus + annotation state -> retrieval_manifest.csv (the fairness audit's join key)
 	$(PY) scripts/eval/retrieval_manifest.py $(EVAL_ARGS)
+
+eval-query-join: ## Eval: annotations x querygen metadata -> annotation_query_join.csv + the two by-facet breakdowns
+	$(PY) scripts/eval/annotation_query_join.py $(EVAL_ARGS)
+
+eval-calibration-examples: ## Eval: worked agreement/disagreement calibration items -> calibration_examples.csv + calibration-examples.md (PER_CELL= to change how many)
+	$(PY) scripts/eval/calibration_examples.py $(EVAL_ARGS) $(if $(PER_CELL),--per-cell $(PER_CELL),)
 
 eval-score-human: ## Eval: frozen export -> eval_metric_estimates.csv (runs `pragmata eval score` from the eval pin; stages filtered CSVs in data/eval-inputs/)
 	$(PY) scripts/eval/score_human_annotations.py $(EVAL_ARGS)

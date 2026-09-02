@@ -56,6 +56,10 @@ make eval-score-human          # eval_metric_estimates.csv, via `pragmata eval s
 make eval-catalog              # corpus_catalog.csv from the publikationsbot vector store (az login)
 make eval-deliverables         # all seven deliverable targets, including the model side below
 
+# Eval appendix  (same freeze, outside eval-deliverables - they cut and illustrate it)
+make eval-query-join           # annotations -> query_id + querygen facets, plus the by-facet breakdowns
+make eval-calibration-examples # worked agreement/disagreement calibration items (PER_CELL= to change how many)
+
 # Synthetic evaluators  (train + apply; GPU host where marked - see docs/synthetic-evaluators.md)
 make eval-train-inputs         # pool the frozen export per task -> data/eval-inputs/training/
 make eval-train-seqlen         # diagnostic: sequence-length truncation per task

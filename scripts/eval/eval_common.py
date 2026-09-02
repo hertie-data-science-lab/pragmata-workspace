@@ -272,6 +272,90 @@ def resolve_corpus_dir(explicit: Path | None = None) -> Path:
     )
 
 
+# The querygen spec's per-query metadata, keyed by output column. Mirrors
+# retrieval_manifest.py's QUERY_META so a facet means the same thing in both files; the
+# spec's `task` is renamed `query_task` to end the collision with the eval task vocabulary
+# (retrieval / grounding / generation).
+QUERY_META: dict[str, str] = {
+    "role": "role",
+    "topic": "topic",
+    "intent": "intent",
+    "query_task": "task",
+    "difficulty": "difficulty",
+    "format": "format",
+    "spec_stem": "spec_stem",
+}
+
+# The facets a reliability or prevalence breakdown is cut by. A subset of QUERY_META: role
+# and topic are free-form per programme and would slice to n=1, and `format` describes the
+# answer's shape rather than what was asked.
+QUERY_FACETS = ("intent", "query_task", "difficulty")
+
+
+def query_metadata(corpus_dir: Path) -> dict[str, dict[str, dict]]:
+    """task -> export text -> that query's curated record, the annotation->query join.
+
+    The exports carry no ``query_id``, so the text is the join key — the same rule
+    ``retrieval_manifest.py`` uses, extended to all three tasks. Which text depends on the
+    task (``TEXT_COLUMNS``): retrieval and generation join on the query, grounding on the
+    answer, because a grounding row carries no query column at all.
+
+    Keyed per task rather than once globally because the three tasks key on different
+    columns and a shared dict would let a grounding answer match a generation query.
+
+    Raises if any key is ambiguous within a task. A duplicated text would silently attach
+    one query's intent to another query's annotations, which is exactly the defect a
+    facet breakdown cannot survive.
+    """
+    paths = sorted(corpus_dir.glob(f"*{CURATED_SUFFIX}"))
+    if not paths:
+        raise SystemExit(f"no *{CURATED_SUFFIX} under {corpus_dir}")
+    records = [r for p in paths for r in ws.read_jsonl(p)]
+    index: dict[str, dict[str, dict]] = {}
+    for task in TASKS:
+        key_column = TEXT_COLUMNS[task][0]
+        by_text: dict[str, dict] = {}
+        collisions: set[str] = set()
+        for record in records:
+            text = str(record.get(key_column, ""))
+            if text in by_text and by_text[text].get("query_id") != record.get(
+                "query_id"
+            ):
+                collisions.add(text)
+            by_text[text] = record
+        if collisions:
+            raise SystemExit(
+                f"{len(collisions)} {key_column} value(s) map to more than one query_id; "
+                f"the {task} join key is not unique and the facet breakdown would "
+                f"attribute annotations to the wrong query."
+            )
+        index[task] = by_text
+    return index
+
+
+def join_query_meta(frame: pd.DataFrame, task: str, index: dict[str, dict[str, dict]]):
+    """Add ``query_id`` and the QUERY_META columns to an export frame, in place-ish.
+
+    Returns (frame_with_columns, n_unmatched). Unmatched rows get empty strings rather
+    than being dropped: a text that fails to join is a real defect in the corpus pin, and
+    the caller must be able to count it instead of losing rows silently.
+    """
+    if frame.empty:
+        return frame, 0
+    by_text = index[task]
+    key_column = TEXT_COLUMNS[task][0]
+    matched = frame[key_column].astype(str).map(by_text)
+    out = frame.copy()
+    out["query_id"] = matched.map(
+        lambda r: r.get("query_id", "") if isinstance(r, dict) else ""
+    )
+    for column, key in QUERY_META.items():
+        out[column] = matched.map(
+            lambda r, k=key: r.get(k, "") if isinstance(r, dict) else ""
+        )
+    return out, int(matched.isna().sum())
+
+
 def programmes(exports: Path) -> list[str]:
     """Programme slugs present in an export tree, sorted, minus the excluded set.
 
@@ -429,6 +513,50 @@ def keep_calibration_rows(frame: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         return frame.iloc[0:0]
     return frame[frame["calibration"].astype(bool)]
+
+
+def iaa_universe(frame: pd.DataFrame, task: str) -> pd.DataFrame:
+    """The exact row population every published IAA number describes.
+
+    Mirrors pragmata's ``iaa_runner._filter_rows``: calibration rows, submitted responses
+    only (a discarded response is an abstention with no labels to agree on). Adds an
+    ``item_key`` column built the way ``iaa_runner._item_key`` builds it — the composite
+    ``record_uuid:chunk_id`` for retrieval, bare ``record_uuid`` otherwise — so a count
+    over this frame reproduces the ``n_items`` in that programme's ``iaa/report.json``.
+
+    Getting the retrieval key wrong is the trap: grouping on ``record_uuid`` alone treats
+    a whole panel as one item and quietly undercounts, because retrieval fans one record
+    out into a row per chunk.
+
+    Raises on a duplicate (item, annotator) pair. Two responses from one annotator on one
+    item would let a single person's label be counted twice and read as agreement.
+    """
+    rows = submitted(keep_calibration_rows(frame))
+    if rows.empty:
+        return rows.assign(item_key=pd.Series(dtype=str))
+    keys = ITEM_KEYS[task]
+    rows = rows.copy()
+    rows["item_key"] = rows[list(keys)].astype(str).agg(":".join, axis=1)
+    duplicated = rows.duplicated(["item_key", "annotator_id"]).sum()
+    if duplicated:
+        raise SystemExit(
+            f"{duplicated} duplicate (item, annotator) pair(s) in the {task} calibration "
+            f"rows; one annotator's label would be counted twice as agreement."
+        )
+    return rows
+
+
+def multi_annotator_items(rows: pd.DataFrame) -> pd.DataFrame:
+    """Keep only items at least two annotators responded to.
+
+    An item one person saw carries no agreement information. Kept separate from
+    ``iaa_universe`` because ``n_items`` in the IAA report counts the full universe,
+    so the two populations must stay distinguishable.
+    """
+    if rows.empty:
+        return rows
+    shared = rows.groupby("item_key")["annotator_id"].transform("nunique") >= 2
+    return rows[shared]
 
 
 def drop_calibration_queries(frame: pd.DataFrame) -> pd.DataFrame:
