@@ -61,10 +61,10 @@ constraints_intro: >-
 constraint_line: >-
   Bei „$when_title“ = $when_answer und „$then_title“ = $then_answer: „$message“
 
-# DRAFT - FLAGGED FOR HUMAN REVIEW. What the annotators already knew when they started: what
-# the Publikationsbot is, who uses it, and which programme area an item belongs to. Written
-# from this repository's docs only (README.md, docs/IMPLEMENTATION-GUIDE.md, the querygen
-# specs' role lists) and to be confirmed by someone who briefed the annotators.
+# What the annotators already knew when they started: what the Publikationsbot is, who uses
+# it, and which programme area an item belongs to. Written from this repository's docs
+# (README.md, docs/IMPLEMENTATION-GUIDE.md, the querygen specs' role lists) and confirmed by
+# the project team on 2026-12-22.
 context: >-
   Der Publikationsbot ist ein Chatbot der Bertelsmann Stiftung. Er beantwortet Anfragen auf
   der Grundlage der Publikationen der Stiftung: Zu jeder Anfrage ruft er Textabschnitte aus
