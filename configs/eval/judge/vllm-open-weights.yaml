@@ -1,0 +1,52 @@
+# LLM judge: a self-hosted open-weights model served by vLLM.
+#
+# A pin, like configs/eval/training/: a judge run records this file's sha256, and the output
+# directory is named from the file name plus the variant switches below. Copy the file to pin
+# a second variant side by side rather than flipping a switch between runs.
+# See docs/synthetic-evaluators.md.
+
+# PLACEHOLDER - TO BE CONFIRMED on the model card before anything is downloaded. Must be the
+# id the vLLM server was started with. The script refuses to call an endpoint while this
+# still starts with PLACEHOLDER.
+model: PLACEHOLDER-open-weights-model-id
+
+# NAMES of the environment variables holding the endpoint, never the values (set them in
+# .env). The base URL includes the version path, e.g. http://localhost:8000/v1. The key may
+# be left unset for a vLLM server started without --api-key.
+base_url_env: JUDGE_VLLM_BASE_URL
+api_key_env: JUDGE_VLLM_API_KEY
+
+# --- variant switches ---
+# few_shot: prepend the human-labelled items named in few_shot_ids.yaml; those items are
+# then never judged.
+few_shot: false
+# reasoning: false = direct answer. true = the answer object starts with a free-text field
+# the model fills before the labels. A model's NATIVE thinking mode is a separate thing,
+# controlled per endpoint through extra_body below.
+reasoning: false
+# Whether the prompt lists the logical-constraint hints. Defaults to true because the
+# annotation UI did show them - as a warning, once an annotator's answers contained the
+# combination (annotation-pin constraints widget, severity `warn` in every
+# configs/annotation/domains/*.yaml).
+show_constraints: true
+
+# --- request ---
+temperature: 0
+seed: 0
+# Enough for the answer object alone; raise it together with `reasoning: true`.
+max_tokens: 64
+# Token logprobs are what P(yes) is computed from, and are required for this judge.
+logprobs: true
+top_logprobs: 20
+# Merged into the request body as is. Endpoint-specific and unvalidated - e.g. turning a
+# model's native thinking off for the direct variant is a chat-template argument whose name
+# depends on the model, so confirm it on the model card:
+#   extra_body: {chat_template_kwargs: {enable_thinking: false}}
+extra_body: {}
+
+# --- operation ---
+concurrency: 8
+request_timeout_s: 300
+# Per item: attempts at a failing request (with backoff), and separately attempts at an
+# answer that does not parse, before the item is recorded as a failure row.
+max_attempts: 4

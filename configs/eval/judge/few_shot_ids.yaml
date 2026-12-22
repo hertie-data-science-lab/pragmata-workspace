@@ -1,0 +1,19 @@
+# The human-labelled items shown to the judge as examples in the few-shot variant.
+#
+# A pin: its sha256 is recorded in every few-shot run's provenance. Each entry names one
+# item by the keys the exports carry - `record_uuid`, plus `chunk_id` for retrieval. The
+# example's text and labels are read from the export tree at run time, and every annotator
+# of the item must have given the same answers, so no consolidation rule is involved. An
+# item named here is never judged, and so never scored.
+#
+# EMPTY UNTIL CHOSEN: the examples are drawn from the development slice's agreed calibration
+# items. A few-shot run refuses to start for a task whose list is empty.
+
+retrieval: []
+# - {record_uuid: "<sha256>", chunk_id: "<doc_id>-c1"}
+
+grounding: []
+# - {record_uuid: "<sha256>"}
+
+generation: []
+# - {record_uuid: "<sha256>"}

@@ -1,0 +1,116 @@
+# The German scaffold of the LLM-judge prompt, assembled by scripts/eval/judge_prompt.py.
+#
+# This file holds every sentence the judge reads that is NOT taken from somewhere else. The
+# rest of the prompt is imported or read, never retyped:
+#   - the two annotator documents, verbatim and whole (docs/annotation-guidelines/);
+#   - the question wordings, field labels and the Ja/Nein options, from the German UI
+#     catalogue of the annotation-pin pragmata installed in the venv;
+#   - the constraint messages, from the same package's constraints widget.
+#
+# A pin, like configs/eval/training/: the sha256 of this file is recorded in every judge
+# run's provenance, and a change here invalidates comparison with earlier runs.
+#
+# The rule for editing it: mechanics, and facts the annotators already had. No label
+# definitions, clarifications or examples of our own - a judge given a clearer rulebook than
+# the humans had is a different experiment (see docs/synthetic-evaluators.md).
+#
+# $placeholders are filled by judge_prompt.py (string.Template).
+
+headings:
+  documents: "Unterlagen für Annotator:innen"
+  questions: "Fragen"
+  constraints: "Hinweise der Annotationsoberfläche"
+  context: "Hintergrund"
+  input: "Eingabe"
+  output: "Ausgabe"
+  examples: "Beispiele"
+
+# The task names as the two documents use them.
+task_titles:
+  retrieval: "Retrieval"
+  grounding: "Grounding"
+  generation: "Generation"
+
+opening: >-
+  Du bearbeitest einen Eintrag aus der Annotation des Publikationsbots, Aufgabe
+  „$task_title“, und beantwortest dazu die Fragen, die auch den menschlichen
+  Annotator:innen gestellt wurden. Maßgeblich sind in dieser Reihenfolge: die beiden
+  Unterlagen für Annotator:innen, der Wortlaut der Fragen aus der Annotationsoberfläche,
+  der Hintergrund und zuletzt die technischen Hinweise zu Eingabe und Ausgabe.
+
+documents_intro: >-
+  Die Annotator:innen haben die folgenden zwei Unterlagen erhalten. Beide sind hier
+  vollständig und unverändert wiedergegeben, also auch die Teile, die andere
+  Annotationsaufgaben betreffen.
+
+document_titles:
+  intro: "Annotation Publikationsbot (Einführung, 15.05.2026)"
+  faq: "FAQ zu den Annotationsrichtlinien (09.06.2026)"
+
+questions_intro: >-
+  Wortlaut und Reihenfolge der Fragen wie in der Annotationsoberfläche. Die
+  Antwortoptionen waren dort bei jeder Frage „$yes“ und „$no“. In eckigen Klammern steht
+  der Feldname der Frage für die Ausgabe.
+
+# Rendered only when the judge config sets show_constraints. The messages themselves are the
+# widget's own English text, imported from the annotation-pin pragmata.
+constraints_intro: >-
+  Die Annotationsoberfläche blendete die folgenden Hinweise ein (auf Englisch, als Warnung
+  vor dem Absenden), sobald die Antworten einer annotierenden Person die jeweils genannte
+  Kombination enthielten:
+constraint_line: >-
+  Bei „$when_title“ = $when_answer und „$then_title“ = $then_answer: „$message“
+
+# DRAFT - FLAGGED FOR HUMAN REVIEW. What the annotators already knew when they started: what
+# the Publikationsbot is, who uses it, and which programme area an item belongs to. Written
+# from this repository's docs only (README.md, docs/IMPLEMENTATION-GUIDE.md, the querygen
+# specs' role lists) and to be confirmed by someone who briefed the annotators.
+context: >-
+  Der Publikationsbot ist ein Chatbot der Bertelsmann Stiftung. Er beantwortet Anfragen auf
+  der Grundlage der Publikationen der Stiftung: Zu jeder Anfrage ruft er Textabschnitte aus
+  diesen Publikationen ab und erzeugt daraus eine Antwort. Genutzt wird er von
+  Mitarbeitenden der Stiftung, zum Beispiel aus Leitung, Fachexpertise, Projektmanagement,
+  Kommunikation und Projektassistenz. Die Annotator:innen kannten den Programmbereich der
+  Stiftung, zu dem ein Eintrag gehört; er ist bei jedem Eintrag angegeben.
+
+input_main: >-
+  Der Eintrag besteht aus den Feldern der Annotationsoberfläche mit ihren dortigen
+  Bezeichnungen: $primary_fields.
+# Full-record mode only.
+input_supporting: >-
+  Zusätzlich ist das Feld „$supporting_field“ als ergänzender Kontext beigefügt und so
+  gekennzeichnet; in der Annotationsoberfläche stand es den Annotator:innen eingeklappt
+  unterhalb dieser Felder zur Verfügung.
+
+# One line naming what the documents mention and the judge is not shown. The parts are joined
+# with "; ". `generated_answer` applies to retrieval in the main mode only: the FAQ lets
+# annotators consult the generated answer in difficult cases, and the main mode shows the
+# judge the primary content alone.
+not_shown_intro: "Nicht Teil dieser Eingabe sind:"
+not_shown:
+  figures: >-
+    die Abbildungen der Unterlagen (dort durch eine Bildbeschreibung in eckigen Klammern
+    ersetzt)
+  meeting: "der in der Einführung angekündigte Einführungstermin"
+  generated_answer: >-
+    die generierte Antwort, die die Annotator:innen laut FAQ in schwierigen Fällen
+    heranziehen konnten
+
+output_direct: >-
+  Antworte ausschließlich mit einem JSON-Objekt, das genau die folgenden Felder in dieser
+  Reihenfolge enthält: $label_fields. Jedes Feld hat den Wert "$yes" oder "$no".
+output_reasoning: >-
+  Antworte ausschließlich mit einem JSON-Objekt, das genau die folgenden Felder in dieser
+  Reihenfolge enthält: "$reasoning_field", dann $label_fields. Schreibe in
+  "$reasoning_field" zuerst deine Überlegungen zu dem Eintrag als Text und beantworte
+  danach die Fragen. Jedes der übrigen Felder hat den Wert "$yes" oder "$no".
+
+# Few-shot variant only.
+examples_intro: >-
+  Die folgenden Einträge haben die Annotator:innen übereinstimmend beantwortet. Sie sind
+  im selben Format wiedergegeben wie der Eintrag, den du bearbeitest.
+example_title: "Beispiel $number"
+example_answers: "Antworten der Annotator:innen:"
+
+item_programme: "Programmbereich: $programme"
+supporting_role: "ergänzender Kontext"
