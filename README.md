@@ -64,7 +64,8 @@ make eval-folds                # build the cross-fitting folds -> configs/eval/f
 make eval-audit-queries        # audit: what can straddle a split or a fold, as counts  (FOLDS= REP=)
 make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus|fold|corpus-fold, FOLD=<k> REP=<r>)
 make eval-predict              # apply one evaluator (TASK= POPULATION= RUN_ID= FOLD= REP= BATCH_SIZE=; GPU host)
-make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION=; CPU box)
+make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION= REP= SINGLE_MODEL=; CPU box)
+make eval-crossfit-assemble    # a task's K fold predictions -> one cross-fitted directory  (TASK= REP=)
 make eval-model-metrics        # evaluator_metrics.csv                        (CPU-only)
 make eval-model-calibration    # evaluator_calibration.csv                    (GPU host)
 

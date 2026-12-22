@@ -175,13 +175,14 @@ def check_fold_share_is_not_the_population(ctx) -> None:
     share = pe.predict("generation", "corpus-fold", fold=1, use_cpu=True)
     assert share.name == f"{ctx.runs['fold1']}-corpus-fold"
     # One fold's fifth of the corpus is on disk and the corpus is not: discovery must find
-    # nothing, and must not accept the share when it is named.
+    # nothing, and must not accept the share when it is named. Asked for as one model's
+    # prediction, which a share is - so that only its population keeps it out.
     cf._refuses(
-        lambda: ss.discover_predictions("corpus", []),
-        "no prediction directory for population 'corpus'",
+        lambda: ss.discover_predictions("corpus", [], cross_fitted=False),
+        "no single-model prediction directory for population 'corpus'",
     )
     cf._refuses(
-        lambda: ss.discover_predictions("corpus", [share.name]),
+        lambda: ss.discover_predictions("corpus", [share.name], cross_fitted=False),
         "holds population 'corpus-fold'",
     )
 
@@ -203,11 +204,11 @@ def check_share_filed_as_the_corpus_is_still_a_share(ctx) -> None:
     record_path.write_text(json.dumps(record))
     try:
         cf._refuses(
-            lambda: ss.discover_predictions("corpus", []),
-            "no prediction directory for population 'corpus'",
+            lambda: ss.discover_predictions("corpus", [], cross_fitted=False),
+            "no single-model prediction directory for population 'corpus'",
         )
         cf._refuses(
-            lambda: ss.discover_predictions("corpus", [old.name]),
+            lambda: ss.discover_predictions("corpus", [old.name], cross_fitted=False),
             "is fold 1's share of 'corpus', not the population",
         )
     finally:

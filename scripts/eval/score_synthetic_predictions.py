@@ -20,9 +20,22 @@ Two populations, and the caveat differs:
   metrics in hand: for grounding and generation those are weak enough that the corpus numbers
   are directional at best (see docs/synthetic-evaluators.md).
 
+And two kinds of prediction for either, which are never mixed up for one another:
+
+- **cross-fitted** (the default) - a directory `assemble_crossfit.py` put together from a
+  task's K fold runs, in which every item was predicted by the model trained without its
+  query. Its workspace record says `cross_fitted: true`. There is one per repetition of
+  the folds; repetition 0, the primary one, is what is scored unless `--rep` names
+  another, and another's numbers go to a file named for it and never over the primary's.
+- **single-model** (`--single-model`) - one evaluator's prediction of the whole population.
+  On `annotated` that model was trained on most of what it is predicting, so the numbers
+  are in-sample and say so only through this flag: it is opt-in for that reason.
+
 Usage:
-  scripts/eval/score_synthetic_predictions.py                       # the annotated population
+  scripts/eval/score_synthetic_predictions.py                       # annotated, cross-fitted
   scripts/eval/score_synthetic_predictions.py --population corpus
+  scripts/eval/score_synthetic_predictions.py --rep 1               # another repetition's cross-fit
+  scripts/eval/score_synthetic_predictions.py --single-model        # one evaluator's prediction
   scripts/eval/score_synthetic_predictions.py --prediction-id <dir> # pin them explicitly
 """
 
@@ -72,11 +85,18 @@ def policy_name(all_panels: bool) -> str:
     return "pred-" + ("allpanels" if all_panels else "complete")
 
 
-def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict]:
+def discover_predictions(
+    population: str, explicit: list[str], cross_fitted: bool = True, rep: int = 0
+) -> dict[str, dict]:
     """task -> the prediction directory to score, and the workspace record that describes it.
 
-    Only directories of the population asked for are candidates, and one fold's share is
-    never one, under whatever population it was filed (ec.share_fold).
+    Only directories of the population AND of the kind asked for are candidates:
+    cross-fitted ones by default, single-model ones when ``cross_fitted`` is false
+    (ec.is_cross_fitted reads the record). The kind is never chosen by what happens to be
+    on disk - a population predicted by one evaluator is not a fallback for a cross-fit
+    that has not been assembled - and a directory named with `--prediction-id` has to be
+    of the kind asked for as well. One fold's share is never a candidate for either,
+    under whatever population it was filed (ec.share_fold).
 
     Prediction directories are named `<evaluator_run_id>-<population>` by
     predict_evaluators.predict, but the name is not parsed to find them: each one carries a
@@ -107,6 +127,9 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
             continue
         if not explicit and (
             record.get("population") != population
+            or ec.is_cross_fitted(record) != cross_fitted
+            # One cross-fit per repetition of the folds, and only the one asked for.
+            or (ec.is_cross_fitted(record) and record.get("rep") != rep)
             # One fold's share, whatever population it was filed as: ec.share_fold.
             or ec.share_fold(record) is not None
         ):
@@ -158,16 +181,53 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
                 f"{population!r}, not the population: its input was\n  staged for that "
                 "fold alone. It was filed before a fold's share had a population of its "
                 "own.\n  Predict the fold again (`make eval-predict TASK=<task> "
-                "POPULATION=corpus-fold FOLD=<k>`); one fold's\n  share is never scored "
-                "as the corpus."
+                "POPULATION=corpus-fold FOLD=<k>`) and\n  assemble the K shares: `make "
+                "eval-crossfit-assemble TASK=<task>`."
+            )
+        if ec.is_cross_fitted(record) != cross_fitted:
+            raise SystemExit(
+                f"{prediction_dir.name} is a {_kind(not cross_fitted)} prediction, and "
+                f"a {_kind(cross_fitted)} one was asked for.\n"
+                + (
+                    "  A single model has been trained on most of the annotated items "
+                    "it predicts. Pass --single-model\n  (make: SINGLE_MODEL=1) to "
+                    "score it on purpose."
+                    if cross_fitted
+                    else "  Drop --single-model to score it."
+                )
+            )
+        if cross_fitted and record.get("rep") != rep:
+            raise SystemExit(
+                f"{prediction_dir.name} is the cross-fit of repetition "
+                f"{record.get('rep')!r} of the folds, and repetition {rep} was asked "
+                "for.\n  Repetition 0 is the primary partition and the others show "
+                "how much a number moves with\n  the partition; each is scored into "
+                f"its own file. Pass --rep {record.get('rep')} (make: REP=) to score "
+                "this one."
             )
         resolved[task] = {"dir": prediction_dir, "record": record}
     if not resolved:
         raise SystemExit(
-            f"no prediction directory for population {population!r} under "
-            f"{ec.PREDICTION_OUTPUTS.relative_to(ws.ROOT)}."
+            f"no {_kind(cross_fitted)} prediction directory for population "
+            f"{population!r}"
+            + (f", repetition {rep} of the folds," if cross_fitted else "")
+            + f" under {ec.PREDICTION_OUTPUTS.relative_to(ws.ROOT)}.\n"
+            + (
+                "  Assemble one from a task's K fold runs: `make eval-crossfit-assemble "
+                f"TASK=<task> REP={rep}`.\n  A single evaluator's prediction of the "
+                "population is "
+                "never taken in its place; --single-model\n  (make: SINGLE_MODEL=1) "
+                "scores one on purpose."
+                if cross_fitted
+                else "  Predict one: `make eval-predict TASK=<task> POPULATION="
+                f"{population}`."
+            )
         )
     return resolved
+
+
+def _kind(cross_fitted: bool) -> str:
+    return "cross-fitted" if cross_fitted else "single-model"
 
 
 def unscoreable_labels(prediction_dir: Path, task: str) -> list[str]:
@@ -234,6 +294,25 @@ def main() -> int:
         ),
     )
     ap.add_argument(
+        "--single-model",
+        action="store_true",
+        help=(
+            "Score one evaluator's prediction of the population instead of the "
+            "cross-fitted one. In-sample on `annotated`: the evaluator was trained on "
+            "most of those items."
+        ),
+    )
+    ap.add_argument(
+        "--rep",
+        type=int,
+        default=None,
+        help=(
+            "Which repetition of the folds' cross-fit to score (default: 0, the "
+            "primary). Any other is written to synthetic_metric_estimates."
+            "<population>.rep<r>.csv."
+        ),
+    )
+    ap.add_argument(
         "--out-dir",
         type=Path,
         default=None,
@@ -270,7 +349,18 @@ def main() -> int:
     ec.require_clean_eval_pin(pin, allow_dirty=args.allow_dirty)
 
     policy = policy_name(args.all_panels)
-    predictions = discover_predictions(args.population, args.prediction_id)
+    cross_fitted = not args.single_model
+    if args.rep is not None and not cross_fitted:
+        raise SystemExit(
+            "--rep names a repetition of the folds, and a single model belongs to none."
+        )
+    rep = args.rep or 0
+    # Repetition 0 is the primary partition and keeps the plain names. Any other is
+    # filed under its own, so its numbers can never land in the headline file.
+    of_rep = f".rep{rep}" if rep else ""
+    predictions = discover_predictions(
+        args.population, args.prediction_id, cross_fitted, rep
+    )
     rows: list[dict] = []
     inputs: list[Path] = []
     per_task_record: dict[str, dict] = {}
@@ -278,7 +368,10 @@ def main() -> int:
     for task in ec.TASKS:
         found = predictions.get(task)
         if found is None:
-            print(f"  {task}: no prediction for this population", file=sys.stderr)
+            print(
+                f"  {task}: no {_kind(cross_fitted)} prediction for this population",
+                file=sys.stderr,
+            )
             continue
         prediction_dir, record = found["dir"], found["record"]
         prediction_id = prediction_dir.name
@@ -305,7 +398,7 @@ def main() -> int:
 
         # One score dir per (population, policy): it holds one JSON per task, exactly this
         # loop, and must not collide with the human scorer's own per-policy dirs.
-        score_id = f"synthetic-{args.population}-{policy}"
+        score_id = f"synthetic-{args.population}{of_rep.replace('.', '-')}-{policy}"
         report_path = run_score(pin, prediction_id, task, score_id, args)
         report = json.loads(report_path.read_text())
         # alphas={} deliberately: attach_alpha then fills `source_labels` - which labels the
@@ -322,7 +415,7 @@ def main() -> int:
 
     target = (
         ws.stage_report_dir("eval", args.out_dir)
-        / f"synthetic_metric_estimates.{args.population}.csv"
+        / f"synthetic_metric_estimates.{args.population}{of_rep}.csv"
     )
     ws.write_csv(
         target,
@@ -333,12 +426,19 @@ def main() -> int:
             inputs=inputs,
             pragmata_src=pin.src,
             population=args.population,
+            cross_fitted=cross_fitted,
+            # The repetition of the folds a cross-fitted prediction is of; null for one
+            # model's.
+            rep=rep if cross_fitted else None,
             policy=policy,
             grain="task x metric, over one predicted population",
             predictions={
                 task: {
                     "prediction_id": record.get("prediction_id"),
                     "evaluator_run_id": record.get("evaluator_run_id"),
+                    # The K runs behind a cross-fitted prediction; null for one model's.
+                    "fold_run_ids": record.get("fold_run_ids"),
+                    "folds_sha256": record.get("folds_sha256"),
                     "evaluator_label_names": record.get("evaluator_label_names"),
                     "input_csv": record.get("input_csv"),
                     "input_csv_sha256": record.get("input_csv_sha256"),
@@ -359,7 +459,8 @@ def main() -> int:
         ),
     )
     print(
-        f"wrote {target} ({len(rows)} rows, population={args.population}, policy={policy})",
+        f"wrote {target} ({len(rows)} rows, population={args.population}, "
+        f"{_kind(cross_fitted)}, policy={policy})",
         file=sys.stderr,
     )
     return 0

@@ -879,6 +879,24 @@ def fold_run_id(task: str, rep: int, fold: int, seed: int, config_sha256: str) -
     return f"{task}-rep{rep}-fold{fold}-s{seed}-c{config_sha256[:8]}"
 
 
+def crossfit_id(task: str, rep: int, seed: int, config_sha256: str) -> str:
+    """What stands in for an evaluator run id on an assembled cross-fitted prediction:
+    `<task>-crossfit-rep<r>-s<seed>-c<config hash, 8>` - a fold run's id without the
+    fold, because it is all K of one repetition (assemble_crossfit.py)."""
+    return f"{task}-crossfit-rep{rep}-s{seed}-c{config_sha256[:8]}"
+
+
+def is_cross_fitted(record: dict) -> bool:
+    """Whether a prediction directory's workspace record is an assembled cross-fit's.
+
+    The one test every reader of `prediction_outputs/` applies, so that "the annotated
+    population" or "the corpus" as predicted by a single model - in-sample for most of
+    what that model was trained on - is never taken where the cross-fitted prediction
+    was meant, or the other way about. A record without the field is a single model's.
+    """
+    return record.get("cross_fitted") is True
+
+
 def share_fold(record: dict) -> int | None:
     """The fold a prediction directory holds a share of, or None for a whole population.
 
@@ -1473,7 +1491,9 @@ def resolve_evaluator_run(task: str, run_id: str | None = None) -> SimpleNamespa
                 "  says so): it trained on the other folds' items, so it can stand for no\n"
                 "  population and no report but its own fold. Predict that with\n"
                 f"    make eval-predict TASK={task} POPULATION=fold FOLD={run.fold}\n"
-                "  or POPULATION=corpus-fold for that fold's share of the corpus."
+                "  or POPULATION=corpus-fold for that fold's share of the corpus. The K "
+                "folds'\n  predictions reach a whole population only together:\n"
+                f"    make eval-crossfit-assemble TASK={task}"
             )
         return run
 
@@ -1505,7 +1525,8 @@ def resolve_evaluator_run(task: str, run_id: str | None = None) -> SimpleNamespa
                 f"  {len(fold_runs)} fold run(s) of a cross-fit are there "
                 f"({', '.join(fold_runs)}), and a fold run is never\n"
                 '  taken as "the evaluator": each may predict only its own fold - '
-                f"make eval-predict TASK={task} POPULATION=fold FOLD=<k>."
+                f"make eval-predict TASK={task} POPULATION=fold FOLD=<k> -\n"
+                "  and `make eval-crossfit-assemble` puts the K predictions together."
                 if fold_runs
                 else "  Train one (make eval-train TASK=<task>) or pull the checkpoints."
             )

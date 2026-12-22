@@ -14,7 +14,7 @@ Seven targets, eight CSVs - `eval-annotation-tables` emits two. All land in `rep
 | `make eval-score-human` | human-annotation | `score_human_annotations.py` | `eval_metric_estimates.csv`, via `pragmata eval score` |
 | `make eval-retrieval-manifest` | fairness-audit | `retrieval_manifest.py` | `retrieval_manifest.csv` |
 | `make eval-catalog` | fairness-audit | `corpus_catalog.py` | `corpus_catalog.csv`, from the publikationsbot vector store (needs `az login`) |
-| `make eval-score-synthetic POPULATION=<p>` | synthetic-evaluator | `score_synthetic_predictions.py` | `synthetic_metric_estimates.<p>.csv`, via `eval score --prediction-id` |
+| `make eval-score-synthetic POPULATION=<p>` | synthetic-evaluator | `score_synthetic_predictions.py` | `synthetic_metric_estimates.<p>.csv`, via `eval score --prediction-id` - of the primary repetition's cross-fitted prediction, or with `SINGLE_MODEL=1` of one evaluator's; `REP=<r>` scores another repetition's into `.<p>.rep<r>.csv` |
 | `make eval-model-metrics` | synthetic-evaluator | `evaluator_report.py` | `evaluator_metrics.csv` |
 | `make eval-model-calibration` | synthetic-evaluator | `evaluator_report.py` | `evaluator_calibration.csv` (needs the GPU environment) |
 
