@@ -197,7 +197,7 @@ The full rules are the annotation protocol; these are the column names the expor
 
 ## `synthetic_metric_estimates.csv`
 
-Written as `synthetic_metric_estimates.<population>.csv`, one file per predicted population.
+Written as `synthetic_metric_estimates.<population>.csv`, one file per predicted population. That name is the primary repetition of the folds' (or, with `SINGLE_MODEL=1`, one evaluator's); a cross-fit of another repetition, scored with `REP=<r>` to show how much the numbers move with the partition, is written as `synthetic_metric_estimates.<population>.rep<r>.csv` with the same columns.
 
 - **Purpose:** the same curated-corpus metric taxonomy as `eval_metric_estimates.csv`, scored on a *synthetic evaluator's* predictions instead of on human labels. Produced by the same `pragmata eval score` CLI, from the same eval pin, with `--prediction-id` in place of `--path`.
 - **Grain:** one row per task x metric, over one predicted population.
@@ -209,7 +209,7 @@ Every column means exactly what it means in [`eval_metric_estimates.csv`](#eval_
 | *(the `alpha_*` four)* | **Absent by definition.** A prediction has one label per item, so there is no annotator disagreement to measure and no calibration population to measure it on. What replaces them is not in this file: it is the evaluator's own quality, in `evaluator_metrics.csv`. |
 | `policy` | The same two-part slug shape, with `pred-` as the first part: `pred-complete` (the reportable one) or `pred-allpanels`. `calib-`/`prod-` cannot apply - predictions carry no annotator, so nothing was double-annotated. |
 | `source_labels` | Unchanged in meaning: which label(s) the *metric's formula* reads. It is what says whether a metric rests on a label this evaluator was trained for at all. |
-| `evaluator_run_id` | The training run whose model produced the predictions. Joins to `evaluator_metrics.csv`'s `training`, and to that run's `train_provenance.workspace.json`. |
+| `evaluator_run_id` | What produced the predictions. For a single model, its training run: joins to `evaluator_metrics.csv`'s `training`, and to that run's `train_provenance.workspace.json`. For a cross-fitted prediction, `<task>-crossfit-rep<r>-s<seed>-c<config hash>`, which names no single run - the K fold runs behind it are `fold_run_ids` in this file's `.provenance.json` and in the prediction directory's own record. |
 | `prediction_id` | The prediction directory these numbers were scored from, `<evaluator_run_id>-<population>`. What `eval score --prediction-id` was given. |
 | `population` | Which unlabelled rows were predicted: `annotated` (the frozen export with labels stripped - the rows the human metrics describe) or `corpus` (the curated corpus, most of which was never annotated). |
 | `status` | As in the human CSV, plus **`evaluator_labels_incomplete`**: the evaluator does not predict a label pragmata's score contract requires, so the metric was not computed. This is grounding, always - see below. |

@@ -683,8 +683,8 @@ def check_fold_run(sidecar: dict, csv_path: Path, run) -> None:
     the repetition, fold, seed and configuration in its record
     (ec.recorded_fold_run_id), so a run
     moved aside under another name, or one trained at a rejected configuration and renamed
-    to pass for the pinned one, is refused: the name is how prediction finds a run,
-    and it is worth only what ties it to the contents.
+    to pass for the pinned one, is refused: the name is how prediction and the assembler
+    find a run, and it is worth only what ties it to the contents.
     """
     record = run.train_record
     record_path = run.run_dir / ec.TRAIN_RECORD
@@ -927,8 +927,8 @@ def predict(
         },
         # For the two fold populations: what the predicting run held out and what it
         # was, copied from its training record once check_fold_run has accepted it. This
-        # is what lets K of these directories be checked against each other on a
-        # machine that holds the predictions and not the checkpoints.
+        # is what lets K of these directories be assembled and checked against each other
+        # on a machine that holds the predictions and not the checkpoints.
         evaluator_fold=(
             {
                 key: run.train_record.get(key)

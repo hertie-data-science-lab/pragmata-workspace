@@ -13,7 +13,8 @@ Per-task configuration lives in [`configs/eval/training/`](../configs/eval/train
 | `make eval-folds` | builds the [cross-fitting folds](#cross-fitting-folds) into `configs/eval/folds/` | either box, CPU-only - needs the eval pin |
 | `make eval-predict-inputs POPULATION=<p>` | stages the unlabelled per-task CSVs into `data/eval-inputs/predict/<p>/` | either box, CPU-only |
 | `make eval-predict TASK=<t> POPULATION=<p> RUN_ID=<id>` | applies one evaluator into `data/eval/prediction_outputs/<run_id>-<p>/` | GPU host |
-| `make eval-score-synthetic POPULATION=<p>` | `synthetic_metric_estimates.<p>.csv` | CPU box - it scores through the eval pin, so it needs the workspace venv and `PRAGMATA_EVAL_SRC` |
+| `make eval-crossfit-assemble TASK=<t>` | puts a task's K fold predictions of one repetition together as one cross-fitted prediction directory per population | either box, CPU-only |
+| `make eval-score-synthetic POPULATION=<p>` | `synthetic_metric_estimates.<p>.csv`, from the cross-fitted prediction unless `SINGLE_MODEL=1` | CPU box - it scores through the eval pin, so it needs the workspace venv and `PRAGMATA_EVAL_SRC` |
 | `make eval-model-metrics` | `evaluator_metrics.csv` | either box, CPU-only |
 | `make eval-model-calibration` | `evaluator_calibration.csv` - re-predicts, so it needs a GPU | GPU host |
 
@@ -156,8 +157,6 @@ Left alone, the last two stay at the Trainer's default of 42 whatever `random_se
 
 **Every curated record has a fold, annotated or not.** `folds.csv` lists the annotated records, but the corpus is a superset and a cross-fitted corpus prediction needs a fold for all of it. `ec.corpus_fold_resolver` is the one rule, applied per repetition of the folds: a record the assignment lists has its fold in that repetition; a record it does not list whose *query* it does - another answer to an annotated question - has that query's fold; any other record gets sha256 of the repetition's seed and its query key, modulo K - on the query, so two unannotated answers to one question share a fold, and by the repetition's seed, so that each repetition deals the never-annotated corpus afresh as it deals the annotated queries afresh. So no corpus item is ever predicted by a model trained on its query, labelled and unlabelled items of a fold share one model, and the rule needs no list of the corpus to be reproduced. `make eval-predict-inputs POPULATION=corpus-fold FOLD=<k>` (`REP=<r>`, default 0) stages fold k's share into `data/eval-inputs/predict/rep<r>-corpus-fold<k>/` - the K shares of a repetition partition the corpus population - and `make eval-predict TASK=<t> POPULATION=corpus-fold FOLD=<k>` predicts it with the same fold run into `prediction_outputs/<run_id>-corpus-fold/`. A share is its own population, `corpus-fold`, and never `corpus`: anything that looks for a corpus prediction must not find a fifth of one.
 
-**Assembling the K corpus shares into one prediction directory is not built yet.** The scorer reads one `corpus` prediction directory per task; the cross-fit leaves K per repetition, one per fold run. Concatenating them - with a record of the fold runs they came from - is a separate step.
-
 **Cross-fitted numbers are out-of-fold for the weights, not for the configuration.** The values pinned in `configs/eval/training/*.yaml` were chosen on the single-split runs' test metrics - the seed-42 test quarter of the same annotated items. The folds now treat every one of those items as held out for some run. So no fold model predicts an item it was trained on, but every fold model was configured with those items' labels in view, and a cross-fitted metric is optimistic by whatever that selection bought. Say so wherever one is reported. It also fixes what may be compared from here on: a configuration, a seed or a threshold is chosen on a run's **inner validation split**, which tlmtc cuts from the training remainder, and never on the held-out fold. tlmtc writes the validation metric nowhere of its own - `evaluation/` holds test-set metrics only - so `eval-train` copies it into `train_provenance.workspace.json` as `inner_validation` (`metric`, `best`, `best_checkpoint`, `epochs_run`), read from the Trainer state at `logs/checkpoint-*/trainer_state.json`, whose `best_metric` is the value at the checkpoint that was kept and whose `log_history` has every epoch's. With a handful of positives in a validation split that number is noisy; it is the allowed comparison, not a precise one.
 
 **Only the run that held a fold out may predict it.** A fold's items are out-of-sample for exactly one run and training data for every other, the single-split evaluators included, and nothing in the output would show the difference. `eval-predict POPULATION=fold|corpus-fold` defaults `RUN_ID` to the derived id - the run of that repetition, at the repetition's seed and the committed configuration - never to the latest run, and compares the repetition, the fold and the assignment hash in that run's `train_provenance.workspace.json` with the staged file's; a mismatch is refused. The repetition is part of that comparison because fold 1 of repetition 1 was trained on most of what fold 1 of repetition 0 holds out: same assignment file, same hash, same fold number, and in-sample.
@@ -171,6 +170,37 @@ Left alone, the last two stay at the Trainer's default of 42 whatever `random_se
 - that `evaluator_report.py` reads a fold run as it reads a single-split one - the run's `data/test.parquet` is then the held-out fold as tlmtc narrowed it;
 - prediction on the two fold populations, and the move of their output to `<run_id>-fold/` and `<run_id>-corpus-fold/`;
 - the corpus rule on the real corpus: it is checked on a synthetic one, and the curated corpus has not been staged by fold.
+
+### Assembling the cross-fitted prediction
+
+The cross-fit leaves K prediction directories per task, population and repetition of the folds, and nothing reads those. `make eval-crossfit-assemble TASK=<t>` puts the K of one repetition together as the two that are read - repetition 0, the primary one, unless `REP=<r>` names another:
+
+| Directory | From |
+|---|---|
+| `prediction_outputs/<t>-crossfit-rep<r>-s<seed>-c<hash>-annotated/` | the K `<run_id>-fold/` shares of repetition r |
+| `prediction_outputs/<t>-crossfit-rep<r>-s<seed>-c<hash>-corpus/` | the K `<run_id>-corpus-fold/` shares of repetition r |
+
+Each has the layout of any other prediction directory - `predictions.csv`, `probabilities.csv`, `pragmata_predict.meta.json`, `predict_provenance.workspace.json` - with the rows in the order of the staged population, so `eval score --prediction-id` takes it as it is. Nothing is predicted and no value is changed: rows are copied as text. It needs no GPU, only the K shares and the staged whole population (`make eval-predict-inputs POPULATION=annotated|corpus`) to check them against - not the runs' checkpoints, and not the staged fold inputs. So the steps need not share a machine: the corpus is staged where the annotation package is installed, the folds are predicted on the GPU host, and the shares are pulled to wherever the assembler runs. What ties them together is content, not location - the hashes each share's record carries, and the item ids in its files. `POPULATION=` assembles one of the two; `REP=` picks the repetition; `SEED=` picks fold runs trained at a seed other than the repetition's own.
+
+**One cross-fit is one repetition.** The K folds of repetition 0 and the K folds of repetition 1 are two partitions of the same items, so a share is never taken across them: the fold runs are derived from the repetition, every share's record has to name it, and each item's fold is worked out in that repetition. Three repetitions give three cross-fitted predictions of each population per task. **Repetition 0's is the primary one** - the one the corrected estimates and the headline tables are computed from; the others say how much a number moves with the partition and the training seed, and are reported as that spread, not averaged into the headline.
+
+What it adds is the checking. Every population asked for is checked before any directory is written, and a directory is written only if all of this holds:
+
+| Check | Against |
+|---|---|
+| all K shares are present | the ids of the runs of this repetition at the committed configuration and its seed, derived as `eval-train FOLD=` derives them - a share of another repetition, or predicted at another configuration, is not found |
+| each directory is the share its name says | the task, population, prediction id and evaluator run id in its own record |
+| every share is of the same cross-fit | the repetition, the fold, K, `folds_sha256`, `export_sha256`, seed and configuration hash the predicting run recorded, against the assignment on disk |
+| the shares have one shape | columns equal across shares; `predictions.csv` and `probabilities.csv` list the same items in the same order |
+| the shares partition the population | every item of the staged population in exactly one share, and nothing else in any |
+| every item is in its own fold's share | each record's fold in this repetition worked out from the assignment itself (`folds.csv` for `annotated`, `ec.corpus_fold_resolver` for `corpus`), not from what staging or prediction recorded |
+| the annotated population is the assignment's export | `export_sha256` of the staged population against the assignment's |
+
+The sixth is the one the estimates rest on: every unit, labelled or not, takes its value from the fold model that was trained without its query.
+
+`tests/eval/check_crossfit.py` assembles a generated cross-fit for all three tasks, and a second repetition's for one of them, checks each assembled value against the run that should have produced it, and holds one refused case per check above.
+
+**How a reader tells the two kinds apart.** An assembled directory's record has `population` `annotated` or `corpus` like a single model's, plus **`cross_fitted: true`**, `rep`, `fold_run_ids`, `folds_sha256`, `k`, `seed`, `config_sha256` and a `shares` list; its `evaluator_run_id` is the cross-fit's id, `<t>-crossfit-rep<r>-s<seed>-c<hash>`, which names no training run. `ec.is_cross_fitted(record)` is the one test, on the field and never on the directory name, and every reader of `prediction_outputs/` has to apply it: a single model's prediction of `annotated` is in-sample for most of those items, and the two must not be taken for one another. `eval-score-synthetic` takes cross-fitted directories only, and single-model ones only with `SINGLE_MODEL=1`; it never falls back from one kind to the other, and a directory named with `--prediction-id` has to be of the kind asked for. Among cross-fitted directories it takes **repetition 0's** - `record["rep"] == 0` is the second half of the test for "the cross-fitted prediction" - and another repetition's only with `REP=<r>`, which also names the output for it (`synthetic_metric_estimates.<population>.rep<r>.csv`), so a secondary repetition's numbers never land in the headline file. Two cross-fits of one task, population and repetition - two seeds, say - are refused as ambiguous, like two evaluators, until one is named.
 
 ## The two populations
 
@@ -241,8 +271,8 @@ make eval-model-calibration PY=$PY                     # re-predicts each run's 
 
 # back on the CPU box from here down - scoring needs the workspace venv and PRAGMATA_EVAL_SRC
 make eval-model-metrics                                # evaluator_metrics.csv
-make eval-score-synthetic POPULATION=annotated
-make eval-score-synthetic POPULATION=corpus
+make eval-score-synthetic POPULATION=annotated SINGLE_MODEL=1   # one evaluator's prediction, by name
+make eval-score-synthetic POPULATION=corpus    SINGLE_MODEL=1
 ```
 
 The cross-fit replaces the single-split lines with one pass per fold. The assignment is built once and committed; a fold then needs:
@@ -256,7 +286,18 @@ make eval-predict TASK=retrieval POPULATION=fold FOLD=0 PY=$PY   # no RUN_ID: it
 make eval-predict-inputs POPULATION=corpus-fold FOLD=0 # CPU-only; fold 0's share of the corpus
 make eval-predict TASK=retrieval POPULATION=corpus-fold FOLD=0 PY=$PY # -> <run_id>-corpus-fold/
 # ...grounding and generation, then FOLD=1..4; then the same with REP=1 and REP=2 (seeds 43, 44)
+
+make eval-predict-inputs POPULATION=annotated          # the whole populations, to check the shares against
+make eval-predict-inputs POPULATION=corpus
+make eval-crossfit-assemble TASK=retrieval             # -> retrieval-crossfit-rep0-s42-c<hash>-annotated/ and -corpus/
+make eval-score-synthetic POPULATION=annotated         # scores the cross-fitted directories of repetition 0
+make eval-score-synthetic POPULATION=corpus
+# the other repetitions, for the spread: REP=1 and REP=2 on both targets
+make eval-crossfit-assemble TASK=retrieval REP=1       # -> retrieval-crossfit-rep1-s43-c<hash>-...
+make eval-score-synthetic POPULATION=annotated REP=1   # -> synthetic_metric_estimates.annotated.rep1.csv
 ```
+
+`eval-score-synthetic` scores the primary repetition's cross-fitted prediction unless told otherwise, which is why the single-split block above passes `SINGLE_MODEL=1`. The same goes for the umbrella: `make eval-deliverables` scores the cross-fitted `annotated` prediction, and `make eval-deliverables SINGLE_MODEL=1` the single evaluators'.
 
 Only the GPU lines need `PY=`. `RUN_ID` is optional, but treat it as required: omitted, the script resolves the latest single-model evaluator for the task (never a fold run), prints that it did, and records it - right for a scratch run, wrong for a published one, because "latest" is a property of the box rather than of the numbers. Pass it for anything whose output leaves the machine.
 
@@ -300,7 +341,8 @@ Every column is defined in the [data dictionary](data-dictionary.md). What the n
 
 **Read the two files together.** A corpus rate produced by a model whose AUC is near chance is not a measurement. The intervals here cover sampling uncertainty over queries *only* - they say nothing about the evaluator being wrong, which is the dominant source of error for two of the three tasks.
 
-- **`annotated` is largely in-sample.** Each evaluator's train and validation splits are roughly three quarters of exactly these items (retrieval 1,152 of 1,561; grounding 335 of 447; generation 530 of 713), so an estimate here is optimistic about the evaluator by an unknown amount. It is the right population for "does the evaluator reproduce the human metric" and the wrong one for "how good is the evaluator".
+- **Cross-fitted or single-model.** The file's `evaluator_run_id` says which: `<task>-crossfit-rep<r>-...` for a prediction assembled from the K fold runs of repetition r ([above](#assembling-the-cross-fitted-prediction)), a training run's id for one evaluator's. The next point is about the second kind only - in a cross-fitted `annotated` prediction no item was predicted by a model trained on it, though the [configuration was chosen with those items in view](#training-and-predicting-one-fold).
+- **`annotated` is largely in-sample for a single model.** Each evaluator's train and validation splits are roughly three quarters of exactly these items (retrieval 1,152 of 1,561; grounding 335 of 447; generation 530 of 713), so an estimate here is optimistic about the evaluator by an unknown amount. It is the right population for "does the evaluator reproduce the human metric" and the wrong one for "how good is the evaluator".
 - **`corpus` is corpus scale with no human baseline at all**, and for grounding and generation it carries the evaluator-quality caveat in full: generation's evaluator shows majority-class collapse on its two highest-prevalence labels (F1 0.93 against an AUC of 0.53), and grounding's is directional at best on two of its three trained labels. Read those rates as an indication of what a better evaluator would be measuring.
 - **Retrieval's `n` differs sharply between the two populations.** `--skip-incomplete-panels` drops 283 of 464 panels on `annotated`, exactly as for the human run, because annotation coverage is partial; corpus panels are complete by construction, so a corpus run drops none. The two `n` are not comparable without reading `n_panels_skipped` beside them.
 - **Grounding rows are always `n = 0`.** Its evaluator trains fewer than its five labels ([above](#training)) and pragmata's grounding score schema requires all five, built from the label map at import time, so the narrowing that makes training possible cannot reach it. The scorer checks the header up front and writes explicit `n = 0` rows with `status = evaluator_labels_incomplete`, rather than letting the CLI reject the frame with what reads like a staging bug. Inventing the missing columns would be fabricating labels. The fix is more negative grounding annotation, not more pipeline.

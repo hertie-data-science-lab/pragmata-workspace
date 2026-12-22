@@ -61,6 +61,7 @@
 #   make eval-predict TASK=retrieval POPULATION=fold FOLD=0   # ...predicted by that run
 #   make eval-predict-inputs POPULATION=corpus-fold FOLD=0   # fold 0's share of the corpus
 #   make eval-predict TASK=retrieval POPULATION=corpus-fold FOLD=0 # ...by the same run
+#   make eval-crossfit-assemble TASK=retrieval          # K fold shares -> one cross-fitted directory
 #   make eval-score-synthetic POPULATION=annotated      # -> synthetic_metric_estimates.*.csv
 #   make eval-model-metrics                             # -> evaluator_metrics.csv
 #   make eval-model-calibration                         # -> evaluator_calibration.csv (GPU)
@@ -122,7 +123,7 @@ PIPELINE_ARGS := $(if $(ONLY),--only $(ONLY),) $(if $(FROM),--from $(FROM),) \
         eval-deliverables eval-annotation-tables eval-retrieval-manifest \
         eval-score-human eval-catalog \
         eval-train-inputs eval-train-seqlen eval-train eval-folds eval-audit-queries \
-        eval-predict-inputs eval-predict eval-score-synthetic \
+        eval-predict-inputs eval-predict eval-crossfit-assemble eval-score-synthetic \
         eval-model-metrics eval-model-calibration \
         transfer-push transfer-pull transfer-verify \
         repro-pin repro-verify repro-reproduce venv-setup docs-check help
@@ -311,9 +312,28 @@ eval-predict: ## Eval prediction: one evaluator over one population -> data/eval
 	  $(if $(FOLD),--fold $(FOLD),) $(if $(REP),--rep $(REP),) $(if $(SEED),--seed $(SEED),) \
 	  $(if $(NONCANONICAL),--allow-noncanonical,)
 
-eval-score-synthetic: ## Eval prediction: score one predicted population -> synthetic_metric_estimates.<population>.csv (POPULATION=annotated|corpus, default annotated)
+# Puts a task's K fold predictions together as the one prediction of each whole population
+# in which every item was predicted by the model trained without its query. Copies rows and
+# predicts nothing, so it needs no GPU - only the K shares (pull them if they were predicted
+# elsewhere) and the staged whole population to check them against. Refuses unless all K
+# shares are there, name the same assignment, export, seed and configuration, and partition
+# the population with every item in its own fold's share.
+eval-crossfit-assemble: ## Eval prediction: a task's K fold predictions -> one cross-fitted prediction directory per population (TASK=, optionally REP=<r>, default 0, POPULATION=annotated|corpus, SEED=, OVERWRITE=1)
+	@case "$(TASK)" in retrieval|grounding|generation) ;; *) \
+	  echo "usage: make eval-crossfit-assemble TASK=retrieval|grounding|generation [REP=<r>] [POPULATION=annotated|corpus] [SEED=<n>] [OVERWRITE=1]"; exit 2 ;; esac
+	$(PY) scripts/eval/assemble_crossfit.py $(TASK) \
+	  $(if $(POPULATION),--population $(POPULATION),) $(if $(REP),--rep $(REP),) \
+	  $(if $(SEED),--seed $(SEED),) $(if $(OVERWRITE),--overwrite,) \
+	  $(if $(NONCANONICAL),--allow-noncanonical,)
+
+# Scores the CROSS-FITTED prediction of the population by default - the directory
+# eval-crossfit-assemble writes, for repetition 0 of the folds, the primary one. REP=<r>
+# scores another repetition's, into a file named for it. One evaluator's prediction of the
+# same population is never taken in its place: SINGLE_MODEL=1 scores one on purpose.
+eval-score-synthetic: ## Eval prediction: score one predicted population -> synthetic_metric_estimates.<population>.csv (POPULATION=annotated|corpus, default annotated; cross-fitted, of repetition REP=<r>, default 0, unless SINGLE_MODEL=1)
 	$(PY) scripts/eval/score_synthetic_predictions.py \
-	  --population $(if $(POPULATION),$(POPULATION),annotated) $(EVAL_ARGS)
+	  --population $(if $(POPULATION),$(POPULATION),annotated) \
+	  $(if $(SINGLE_MODEL),--single-model,) $(if $(REP),--rep $(REP),) $(EVAL_ARGS)
 
 # These two were one target behind PART=, which hid the fact that only one of them needs a
 # GPU. Split so the prerequisite is visible in the target name, as it is everywhere else.
