@@ -157,10 +157,9 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
 def unscoreable_labels(prediction_dir: Path, task: str) -> list[str]:
     """The task's label columns the prediction does not carry, which scoring requires.
 
-    This is grounding, concretely. It trains on three of its five labels - `support_present`
-    and `source_cited` have too few negative items for any split to give tlmtc class support,
-    see docs/synthetic-evaluators.md - so its predictions.csv has three label columns. pragmata's
-    GROUNDING_SCORE_SCHEMA requires all five, built from LABEL_COLUMNS_BY_TASK at module
+    This is grounding, concretely. It is trained on fewer labels than it has
+    (ec.TRAINED_LABELS, and docs/synthetic-evaluators.md for why), so its predictions.csv is
+    short of label columns. pragmata's GROUNDING_SCORE_SCHEMA requires all five, built from LABEL_COLUMNS_BY_TASK at module
     IMPORT time, so the narrowing that makes training possible cannot reach it and the score
     CLI rejects the frame outright.
 

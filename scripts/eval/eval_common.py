@@ -17,10 +17,13 @@ Import with the same preamble the annotation scripts use::
 
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +75,41 @@ LABELS: dict[str, tuple[str, ...]] = {
         "incomplete",
         "unsafe_content",
     ),
+}
+
+# The labels each task's evaluator is TRAINED on, in the order of LABELS. One table, read by
+# staging, training, the fold build's feasibility check and every provenance record, so that
+# what is checked and recorded is what is trained. No config field can express it: narrowing
+# the label set means reassigning pragmata's LABEL_COLUMNS_BY_TASK, and its settings forbid
+# extra keys (train_evaluators._narrow_labels).
+#
+# The rule is the reporting floor - a label is trained only if it can be reported, which
+# takes build_folds.REPORTING_FLOOR items in its smaller class - with two exceptions that are
+# forced from outside:
+#
+# - grounding keeps `contradicted_claim_present`, which is under the floor, because tlmtc
+#   refuses a task with fewer than two label columns. It is trained and not reported.
+# - generation keeps `unsafe_content`, also under the floor, because pragmata's generation
+#   score contract requires all five label columns in a prediction. Without it `eval score`
+#   refuses the frame, and every generation metric goes with it, not only the one that
+#   rests on the label.
+#
+# Grounding's other three are not trained. `support_present` and `source_cited` cannot be:
+# in the 2026-07-30 export's 447 grounding items - each record's responses consolidated by
+# majority, the grain tlmtc splits and trains on - support_present is 445 positive / 2
+# negative (672 / 2 at response-row grain) and source_cited is 446 / 1 (669 / 5), and two and
+# one negative items cannot give tlmtc class support across a train/val/test split at any
+# ratio. `fabricated_source` is under the reporting floor and nothing forces it in. Re-check
+# on a future export: `make eval-folds` prints the item counts of every label, and
+# `check-sequence-length` those of one task.
+#
+# The untrained pair is what grounding_presence_rate and citation_presence_rate rest on in
+# score_human_annotations.py, and conditional_fabrication_rate needs fabricated_source, so
+# the trained evaluator covers strictly less than the human-label metrics do.
+TRAINED_LABELS: dict[str, tuple[str, ...]] = {
+    "retrieval": LABELS["retrieval"],
+    "grounding": ("unsupported_claim_present", "contradicted_claim_present"),
+    "generation": LABELS["generation"],
 }
 
 # The columns identifying one ITEM — one record's responses majority-consolidated, the
@@ -534,6 +572,257 @@ def pooled_agreement(snapshot: dict) -> dict[tuple[str, str], dict]:
     }
 
 
+# --- cross-fitting folds: one assignment per query, shared by all three tasks ------------
+#
+# K-fold cross-fitting gives every annotated item a prediction from a model that never saw
+# it. The assignment is built once by build_folds.py, committed, and read by retraining, the
+# LLM judge and the DSL correction alike, so its format is defined here rather than in the
+# script that happens to write it. See docs/synthetic-evaluators.md.
+
+FOLDS_DIR = ws.ROOT / "configs" / "eval" / "folds"
+FOLDS_CSV = FOLDS_DIR / "folds.csv"
+
+# One row per annotated RECORD, not per query, although the fold is a property of the query:
+# the grounding export carries no query text at all (its text columns are the answer and the
+# context set), so a consumer holding a grounding row can only reach its fold through
+# `record_uuid`. Every staged CSV of every task carries that column, which makes it the one
+# join key that works everywhere. `query_key` is what the folds were grouped on, and
+# `programme` what they were stratified on.
+# The file holds one row per record and one fold column per repetition (fold_column);
+# load_folds hands back ONE repetition, in FOLD_COLUMNS.
+FOLD_ID_COLUMNS = ("record_uuid", "query_key", "programme")
+FOLD_COLUMNS = (*FOLD_ID_COLUMNS, "fold")
+
+
+def fold_column(rep: int) -> str:
+    """The assignment file's column for repetition ``rep``."""
+    return f"fold_rep{rep}"
+
+
+# Bumped whenever query_words or query_key changes what two texts share a key. An
+# assignment records the version it was keyed under and load_folds refuses any other: a
+# fold is looked up by keying a query NOW in an assignment keyed THEN, and across two
+# versions the same question misses.
+QUERY_KEY_VERSION = 2
+
+_TRANSLITERATED = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue"})
+
+
+def query_words(query: str) -> str:
+    """A query reduced to its words: lower-case letters and digits, one space between.
+
+    What is left of a question once everything a copy of it can differ in is gone. In
+    order:
+
+    1. HTML entities are unescaped, repeatedly, so `&amp;` and a doubly escaped
+       `&amp;amp;` are both `&`;
+    2. Unicode NFKC, then `str.casefold()` - ligatures, full-width forms, case, `ß` -> `ss`;
+    3. `ä ö ü` -> `ae oe ue`, the German transliteration, then NFKD so that any other
+       accent separates from its letter;
+    4. letters and digits are kept. Format characters (zero-width space and joiners, soft
+       hyphen, byte-order mark) and combining marks are deleted, so they cannot split a
+       word. Everything else - whitespace, punctuation of any kind, quotes, dashes,
+       symbols - separates words, and runs of it collapse to one space.
+
+    query_key hashes it with the spaces removed.
+    """
+    text = query
+    while (unescaped := html.unescape(text)) != text:
+        text = unescaped
+    text = unicodedata.normalize("NFKC", text).casefold().translate(_TRANSLITERATED)
+    kept = []
+    for character in unicodedata.normalize("NFKD", text):
+        category = unicodedata.category(character)
+        if category[0] in "LN":
+            kept.append(character)
+        elif category != "Cf" and category[0] != "M":
+            kept.append(" ")
+    return " ".join("".join(kept).split())
+
+
+def query_key(query: str) -> str:
+    """The public key of a query: sha256 over its letters and digits, as 64 hex characters.
+
+    The exports carry no query id, and query text is 1:1 with one, so the text is the
+    identity - but raw text does not belong in a committed id list, and raw text is not
+    stable either: the same question comes back from an export, a corpus file or a
+    hand-edit with a trailing space, a missing question mark, curly quotes, a soft hyphen
+    or an escaped ampersand. So the key is taken over query_words with the spaces removed
+    as well: nothing but the letters and digits of the question, in order.
+
+    That is deliberately coarse. A key is a function of the text, so it can only MERGE
+    questions, never split one, and merging is the safe direction: two questions sharing a
+    fold costs nothing, whereas one question straddling two folds is the leak the folds
+    exist to prevent. What it cannot see is a rewording - a typo, a dropped word - and
+    for that it is not the check.
+    """
+    return hashlib.sha256(query_words(query).replace(" ", "").encode()).hexdigest()
+
+
+def is_canonical_exports(exports: Path) -> bool:
+    """Whether a resolved export tree is the pinned freeze, at either place a box holds it."""
+    pulled = ws.DATA_DIR / "transfer" / "exports-frozen" / FREEZE_DATE
+    return exports.resolve() in (FROZEN_EXPORTS.resolve(), pulled.resolve())
+
+
+def export_sha256(exports: Path) -> str:
+    """One hash for the export files a pooled staging reads: what "this export" means.
+
+    Over `<programme>/<task>.csv` for every pooled programme and task, as a sorted
+    manifest of path and file sha256 (an absent file is recorded as absent). It is what
+    ties a fold assignment to an export by content - the freeze date says where a tree
+    should have come from, this says what is in it.
+    """
+    lines = []
+    for programme in programmes(exports):
+        for task in TASKS:
+            path = exports / programme / f"{task}.csv"
+            digest = ws.sha256_file(path) if path.is_file() else "absent"
+            lines.append(f"{programme}/{task}.csv\t{digest}")
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def export_stamp(exports: Path) -> dict:
+    """What a file built from an export tree records about that tree.
+
+    ``freeze_date`` is the pinned date ONLY for the pinned freeze. Any other tree gets
+    null and ``canonical_freeze: false``: a tree passed with --exports is a development
+    input, and stamping it with the pin would pass it off as the citable dataset.
+    ``exports`` and ``export_sha256`` say which tree it was, and what was in it.
+    """
+    canonical = is_canonical_exports(exports)
+    shown = exports.resolve()
+    shown = shown.relative_to(ws.ROOT) if shown.is_relative_to(ws.ROOT) else shown
+    return {
+        "freeze_date": FREEZE_DATE if canonical else None,
+        "canonical_freeze": canonical,
+        "exports": str(shown),
+        "export_sha256": export_sha256(exports),
+    }
+
+
+def pool_submitted(exports: Path) -> dict[str, pd.DataFrame]:
+    """Every task's submitted responses pooled across programmes, keyed by task.
+
+    The pooling `train_evaluators.combine` and `predict_evaluators.stage_annotated` apply:
+    programmes derived from the tree (which also refuses a stale freeze pin), submitted
+    responses only, and `source_domain` written rather than trusted. A task nobody annotated
+    is an error rather than an empty frame, for the reason `combine` gives.
+    """
+    names = programmes(exports)
+    pooled: dict[str, pd.DataFrame] = {}
+    for task in TASKS:
+        frames = []
+        for programme in names:
+            frame = submitted(read_task(exports, programme, task))
+            if not frame.empty:
+                frames.append(frame.assign(source_domain=programme))
+        if not frames:
+            raise SystemExit(
+                f"no programme contributed any {task} rows from {exports}.\n"
+                "  Check the export tree is populated."
+            )
+        pooled[task] = pd.concat(frames, ignore_index=True)
+    return pooled
+
+
+def consolidated_items(
+    frame: pd.DataFrame, task: str, labels: tuple[str, ...] | None = None
+) -> pd.DataFrame:
+    """One row per item with its labels majority-consolidated, as integers.
+
+    pragmata's own consolidation, as in `consolidated_prevalence`, returning the rows rather
+    than one label's count. ``labels`` consolidates over a narrower label set, which is not
+    the same as consolidating over all of them and reading fewer columns: a tied label takes
+    its value from the row that matches every strict-majority label, so which labels take
+    part decides which row that is. A task trained on fewer labels than it has
+    (TRAINED_LABELS) needs its item labels to be the ones training sees. The narrowing is undone on the way out.
+    """
+    consolidate, Task = _pragmata_consolidate()
+    from pragmata.core.schemas import eval_input
+
+    labelled = frame.astype({column: "int64" for column in LABELS[task]})
+    full = eval_input.LABEL_COLUMNS_BY_TASK[Task(task)]
+    eval_input.LABEL_COLUMNS_BY_TASK[Task(task)] = tuple(labels or full)
+    try:
+        return consolidate(labelled, task=Task(task))
+    finally:
+        eval_input.LABEL_COLUMNS_BY_TASK[Task(task)] = full
+
+
+def rep_seed(sidecar: dict, rep: int) -> int:
+    """The seed of one repetition of an assignment: what the fold runs of that repetition
+    are trained at, and where its deal started. Not necessarily what it was dealt at - a
+    draw the training library would refuse is redrawn, and `deal_seeds` records that."""
+    return int(sidecar["rep_seeds"][rep])
+
+
+def load_folds(path: Path, rep: int = 0) -> tuple[pd.DataFrame, dict]:
+    """One repetition of the fold assignment, and the provenance sidecar of the file.
+
+    The file holds R partitions of the same records, one fold column each. This
+    returns repetition ``rep`` alone, in FOLD_COLUMNS - a caller sees one partition and
+    cannot read another's fold by accident. Repetition 0 is the primary one.
+
+    Refused unless file and sidecar agree, the same discipline `require_fresh_staged_csv`
+    applies to a staged CSV: the sidecar is required and its recorded sha256 must match the
+    bytes on disk, because every consumer names the assignment by that hash. The shape is
+    checked as well, in every repetition - one row per record, a fold in range, and one
+    fold per query - since a hand-edited assignment that splits a query would otherwise
+    leak silently.
+    """
+    shown = path.relative_to(ws.ROOT) if path.is_relative_to(ws.ROOT) else path
+    rebuild = "  Build one with `make eval-folds`."
+    if not path.exists():
+        raise SystemExit(f"no fold assignment at {shown}.\n{rebuild}")
+    sidecar_file = sidecar_path(path)
+    if not sidecar_file.exists():
+        raise SystemExit(f"{shown} has no {sidecar_file.name} beside it.\n{rebuild}")
+    sidecar = json.loads(sidecar_file.read_text(encoding="utf-8"))
+    if sidecar.get("output_sha256") != ws.sha256_file(path):
+        raise SystemExit(
+            f"{shown} does not match its sidecar - it changed after it was built.\n{rebuild}"
+        )
+    if sidecar.get("query_key_version") != QUERY_KEY_VERSION:
+        raise SystemExit(
+            f"{shown} was keyed under query key version "
+            f"{sidecar.get('query_key_version', 1)}, and this code keys queries under "
+            f"version {QUERY_KEY_VERSION}.\n  The two do not give one question one key, "
+            f"so a record's fold cannot be looked up across them.\n{rebuild}"
+        )
+
+    if "repetitions" not in sidecar:
+        raise SystemExit(
+            f"{shown} holds a single partition: it was built before the folds were "
+            f"repeated.\n{rebuild}"
+        )
+    repetitions = int(sidecar["repetitions"])
+    if rep not in range(repetitions):
+        raise SystemExit(
+            f"{shown} has repetitions 0..{repetitions - 1}; there is no repetition {rep}."
+        )
+
+    folds = pd.read_csv(path, dtype={"record_uuid": str, "query_key": str})
+    columns = [*FOLD_ID_COLUMNS, *(fold_column(r) for r in range(repetitions))]
+    problems = []
+    if list(folds.columns) != columns:
+        problems.append(f"columns are {list(folds.columns)}, not {columns}")
+    else:
+        if folds["record_uuid"].duplicated().any():
+            problems.append("a record_uuid appears twice")
+        for column in columns[len(FOLD_ID_COLUMNS) :]:
+            if not folds[column].isin(range(int(sidecar["k"]))).all():
+                problems.append(f"{column} lies outside 0..{int(sidecar['k']) - 1}")
+            if folds.groupby("query_key")[column].nunique().gt(1).any():
+                problems.append(
+                    f"a query_key is spread over more than one fold in {column}"
+                )
+    if problems:
+        raise SystemExit(f"{shown} is not a fold assignment: {'; '.join(problems)}.")
+    one = folds[[*FOLD_ID_COLUMNS, fold_column(rep)]]
+    return one.rename(columns={fold_column(rep): "fold"}), sidecar
+
+
 # --- staged inputs: the freshness guard both model stages apply --------------------------
 
 
@@ -829,8 +1118,8 @@ def _evaluator_run(run_id: str, meta: dict) -> SimpleNamespace:
     The two say different things and callers need both. pragmata's
     ``pragmata_train.meta.json`` carries run_id, task and a timestamp - which is what run
     selection turns on. tlmtc's ``train_run_meta.json`` carries the model side, of which
-    ``label_names`` is the load-bearing field downstream: grounding trains on three of its five
-    labels, so what a prediction can possibly contain (and therefore whether it is scoreable at
+    ``label_names`` is the load-bearing field downstream: a task can be trained on fewer
+    labels than it has (TRAINED_LABELS), so what a prediction can possibly contain (and therefore whether it is scoreable at
     all) is decided there rather than by the task. Absent rather than empty when the file is
     missing, so a caller can tell "no labels" from "cannot say".
     """

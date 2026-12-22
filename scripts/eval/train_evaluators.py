@@ -63,27 +63,6 @@ COMMON_CONFIG = TRAINING_CONFIGS / "_common.yaml"
 SEQUENCE_LIMITS = (1024, 1536, 2048, 3072, 4096, 6144, 8192)
 
 
-# Grounding trains on three of its five labels. The deciding counts are at ITEM grain - each
-# record's responses majority-consolidated, which is what tlmtc splits and trains on, not the
-# per-response rows of the staged CSV. In the 2026-07-30 export's 447 grounding items:
-# support_present is 445 positive / 2 negative (672 / 2 at response-row grain) and source_cited
-# is 446 / 1 (669 / 5). Two and one negative items cannot give tlmtc full class support per
-# label across a train/val/test split at any ratio, so it refuses the run outright. This is a
-# data floor, not a tuning problem: the newer export added grounding rows and not one new
-# negative for either label. Re-check on a future export - `check-sequence-length` prints these
-# item counts, and `combine` the response-row ones.
-#
-# The dropped pair is exactly what grounding_presence_rate and citation_presence_rate rest
-# on in score_human_annotations.py, so the trained evaluator covers strictly less than the
-# human-label metrics do. That asymmetry is intended and worth remembering when comparing
-# the two.
-GROUNDING_TRAIN_LABELS = (
-    "unsupported_claim_present",
-    "contradicted_claim_present",
-    "fabricated_source",
-)
-
-
 def _task_config(task: str) -> dict:
     """_common.yaml deep-merged with <task>.yaml, task values winning.
 
@@ -138,33 +117,31 @@ def _train(eval_api, **kwargs):
         ) from exc
 
 
-def _narrow_grounding_labels(task: str) -> tuple[str, ...] | None:
-    """Restrict grounding to its trainable labels. A no-op for the other two tasks.
+def _narrow_labels(task: str) -> tuple[str, ...] | None:
+    """Restrict a task to its trained labels, ec.TRAINED_LABELS. None where that is all of them.
 
     Reassigns pragmata's LABEL_COLUMNS_BY_TASK, which reaches only the code that re-reads it
     at CALL time: core/eval/transforms.py, where the label set decides what gets consolidated
     by majority and which columns become tlmtc's `label_*`. It does NOT reach the input
-    contract. GROUNDING_TRAIN_SCHEMA is built from the same mapping at module IMPORT time in
-    core/schemas/eval_input.py, so it has already frozen all five labels; the read still rejects
-    a CSV missing support_present or source_cited. The staged CSV carries every export column, so
-    that costs nothing here - but it means the two labels are dropped from training, not from
-    the input.
+    contract. Each task's train schema is built from the same mapping at module IMPORT time in
+    core/schemas/eval_input.py, so it has already frozen every label; the read still rejects
+    a CSV missing one that is not trained. The staged CSV carries every export column, so
+    that costs nothing here - but it means a label is dropped from training, not from the
+    input.
 
     Shared by `train` and `check-sequence-length` so the diagnostic consolidates over the same
-    label set the run will, rather than over all five. Callers must have gone through
+    label set the run will, rather than over all of them. Callers must have gone through
     ec.pragmata_eval() first, so that the import below resolves the same pragmata the run uses.
     """
-    if task != "grounding":
+    trained = ec.TRAINED_LABELS[task]
+    if trained == ec.LABELS[task]:
         return None
     from pragmata.core.schemas import eval_input
     from pragmata.core.schemas.annotation_task import Task
 
-    eval_input.LABEL_COLUMNS_BY_TASK[Task.GROUNDING] = GROUNDING_TRAIN_LABELS
-    print(
-        f"grounding labels narrowed to: {', '.join(GROUNDING_TRAIN_LABELS)}",
-        file=sys.stderr,
-    )
-    return GROUNDING_TRAIN_LABELS
+    eval_input.LABEL_COLUMNS_BY_TASK[Task(task)] = trained
+    print(f"{task} labels narrowed to: {', '.join(trained)}", file=sys.stderr)
+    return trained
 
 
 def _training_csv(task: str) -> tuple[Path, dict]:
@@ -319,7 +296,7 @@ def check_sequence_length() -> int:
     Also prints per-label positive/negative counts at that same item grain. It is the one
     place that can: the counts `combine` prints are response rows, and the gap between the two
     is what decides whether tlmtc can give a label full class support across the split - the
-    reason grounding trains on three labels rather than five.
+    reason grounding is trained on fewer labels than it has.
     """
     from transformers import AutoTokenizer
 
@@ -357,7 +334,7 @@ def check_sequence_length() -> int:
         # Narrow exactly as `train` does, so what gets tokenised below is what the run
         # tokenises: the label set decides which row represents an item when its annotators
         # disagree, and therefore which text is measured.
-        narrowed = _narrow_grounding_labels(task)
+        narrowed = _narrow_labels(task)
         tlmtc_frame = build_tlmtc_frame(frame, task=task_enum, mode="train")
 
         tokenizer = AutoTokenizer.from_pretrained(checkpoint)
@@ -400,9 +377,9 @@ def train(task: str, threshold_type: str | None = None) -> int:
     - ``base_dir`` and ``labeled_data_path`` are machine-dependent, so they must not be
       committed to a config file; they are passed as overrides, which pragmata deep-merges
       over the config layer.
-    - Grounding's label narrowing reassigns a pragmata module-level mapping. EvalTrainSettings
-      forbids extra keys, so it could not live in the YAML even as an ignored field. What that
-      reassignment does and does not reach is in _narrow_grounding_labels.
+    - The label narrowing (ec.TRAINED_LABELS) reassigns a pragmata module-level mapping.
+      EvalTrainSettings forbids extra keys, so it could not live in the YAML even as an
+      ignored field. What that reassignment does and does not reach is in _narrow_labels.
 
     Checks run cheapest-first: the staged CSV before the GPU, because a missing or stale input
     is the likelier mistake and reporting it as a GPU problem sends the reader to the wrong
@@ -441,7 +418,7 @@ def train(task: str, threshold_type: str | None = None) -> int:
     )
 
     ec.require_gpu(use_cpu=bool(config.get("train_kwargs", {}).get("use_cpu")))
-    narrowed = _narrow_grounding_labels(task)
+    _narrow_labels(task)
 
     print(
         f"training {task} from {csv_path.relative_to(ws.ROOT)} "
@@ -474,7 +451,7 @@ def train(task: str, threshold_type: str | None = None) -> int:
         training_csv_sha256=ws.sha256_file(csv_path),
         freeze_date=sidecar.get("freeze_date"),
         config=config,
-        grounding_train_labels=list(narrowed) if narrowed else None,
+        trained_labels=list(ec.TRAINED_LABELS[task]),
     )
     (Path(result.paths.run_dir) / "train_provenance.workspace.json").write_text(
         json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
