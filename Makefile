@@ -274,10 +274,11 @@ eval-score-synthetic: ## Eval prediction: score one predicted population -> synt
 # Not part of eval-deliverables: it needs a corpus prediction per task, and which surrogates
 # it corrects is a choice (PREDICTION_IDS) rather than a property of the box. Left unset it
 # takes every corpus prediction on disk, which is right for a scratch run only.
-eval-dsl: ## Eval prediction: correct the corpus predictions with the human labels (DSL) -> dsl_metric_estimates.csv, dsl_balance.csv (PREDICTION_IDS="<dir> ...", EXCLUDE=<ids file>, FOLDS=<folds csv>; CPU box)
+eval-dsl: ## Eval prediction: correct the corpus predictions with the human labels (DSL) -> dsl_metric_estimates.csv, dsl_balance.csv (PREDICTION_IDS="<dir> ...", EXCLUDE=<ids file>, MIN_LABELLED=<n per programme>, FOLDS=<folds csv>; CPU box)
 	$(PY) scripts/eval/dsl_estimates.py $(EVAL_ARGS) \
 	  $(foreach id,$(PREDICTION_IDS),--prediction-id $(id)) \
 	  $(if $(EXCLUDE),--exclude $(EXCLUDE),) \
+	  $(if $(MIN_LABELLED),--min-labelled $(MIN_LABELLED),) \
 	  $(if $(FOLDS),--folds $(FOLDS),)
 
 # These two were one target behind PART=, which hid the fact that only one of them needs a

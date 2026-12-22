@@ -4,8 +4,9 @@
 `check_dsl.py` checks the estimator on plain tables. This checks what surrounds it in
 `scripts/eval/dsl_estimates.py`: reading an export tree and prediction directories, scoring
 both sides with pragmata's own functions, joining them on `record_uuid`, the fold file and
-the predicted probabilities it hands the estimator, the exclusion file, the panel-size
-sensitivity columns, the flagged gaps, the two CSVs and their provenance.
+the predicted probabilities it hands the estimator, the exclusion file, the labelled-count
+cutoff, the panel-size sensitivity columns, the flagged gaps, the two CSVs and their
+provenance.
 
 Everything it reads is generated here, into a temporary directory, in the documented layouts:
 an export tree with the columns `pragmata annotation export` writes, curated-corpus JSONL,
@@ -51,6 +52,11 @@ EVALUATOR_GROUNDING_LABELS = (
     "contradicted_claim_present",
     "fabricated_source",
 )
+
+# The cutoff the generated workspace is checked under. With its labelled counts per programme
+# it leaves retrieval with no programme to correct, grounding with two of three, and
+# generation untouched. Everything else here runs with the cutoff off (1).
+CUTOFF = 24
 
 EXPORT_HEAD = [
     "record_uuid",
@@ -405,6 +411,7 @@ def run(
         "--corpus-dir", str(world["corpus"]),
         "--out-dir", str(out),
         "--allow-dirty",
+        "--min-labelled", "1",
         *(("--folds", str(world["folds_file"])) if folds else ()),
         *extra,
     ]  # fmt: skip
@@ -885,6 +892,120 @@ def check_panels_and_programmes(world: dict, root: Path, base: dict) -> None:
     )
 
 
+def check_cutoff(
+    world: dict, estimates: pd.DataFrame, cut: pd.DataFrame, cut_prov
+) -> None:
+    """Programmes below the cutoff are reported automated-only; the rest is corrected alone.
+
+    `estimates` is the run with the cutoff off, `cut` the same inputs under CUTOFF.
+    """
+    assert cut_prov["min_labelled"] == CUTOFF and set(cut["min_labelled"]) == {CUTOFF}
+    assert set(estimates["min_labelled"]) == {1}
+    assert "below_min_labelled" not in set(estimates["status"])
+
+    # The cutoff changes what a row holds, never which rows there are.
+    key = ["prediction_id", "metric", "subgroup", "level"]
+    assert cut[key].equals(estimates[key])
+
+    thin_by_prediction = {
+        "ev-retrieval-corpus": ["alpha", "beta", "gamma"],
+        "ev-grounding-corpus": ["gamma"],
+        "judge-grounding-corpus": ["gamma"],
+        "ev-generation-corpus": [],
+    }
+    corrected_columns = [
+        c for c in cut.columns if c.startswith(("human_only", "dsl")) or c == "ess_gain"
+    ]
+    for prediction_id, thin in thin_by_prediction.items():
+        record = cut_prov["surrogates"][prediction_id]
+        strata = {s["programme"]: s for s in record["strata"]}
+        assert thin == [p for p, s in strata.items() if s["n_labelled"] < CUTOFF], (
+            "the generated workspace no longer has the labelled counts CUTOFF assumes"
+        )
+        assert record["programmes_below_min_labelled"] == [
+            {k: strata[p][k] for k in ("programme", "n_population", "n_labelled")}
+            for p in thin
+        ]
+        n_thin = sum(strata[p]["n_population"] for p in thin)
+        assert record["n_uncorrected"] == n_thin
+
+        mine = cut[cut["prediction_id"] == prediction_id].reset_index(drop=True)
+        before = estimates[estimates["prediction_id"] == prediction_id].reset_index(
+            drop=True
+        )
+        if not thin:
+            # Nothing below the cutoff: the same file, but for the cutoff it names.
+            same = [c for c in cut.columns if c != "min_labelled"]
+            assert mine[same].equals(before[same])
+            continue
+
+        for (_, row), (_, old) in zip(mine.iterrows(), before.iterrows()):
+            if row["status"] == "evaluator_labels_incomplete":
+                assert row["n_uncorrected"] == n_thin
+                assert row["n_population"] == old["n_population"] - n_thin
+            elif row["subgroup"] == "programme" and row["level"] in thin:
+                # Automated-only, on all of the programme's records, and nothing else.
+                assert row["status"] == "below_min_labelled"
+                assert row["automated_only"] == old["automated_only"] != ""
+                assert row["automated_only_ci_low"] != "" != row["automated_only_se"]
+                assert all(row[c] == "" for c in corrected_columns)
+                assert row["n_population"] == old["n_population"]
+                assert row["n_uncorrected"] == row["n_population"]
+                assert 0 < row["n_labelled"] == old["n_labelled"] < CUTOFF
+            elif row["subgroup"] == "programme":
+                # A corrected programme: its labelled sample says what it said. Its DSL
+                # estimate is near where it was and not on it - the prediction is now fitted
+                # without the labels of the programmes left out.
+                assert row["n_uncorrected"] == 0 and row["status"] == old["status"]
+                assert row["human_only"] == old["human_only"]
+                assert 0 < abs(float(row["dsl"]) - float(old["dsl"])) < 0.05
+            elif len(thin) == len(strata) or row["level"] == "rare":
+                # No record of the row is in a corrected programme: automated-only, on all.
+                assert row["status"] in ("below_min_labelled", "uncorrected_no_labels")
+                assert (row["status"] == "below_min_labelled") == (
+                    row["n_labelled"] > 0
+                )
+                assert row["n_population"] == old["n_population"]
+                assert row["n_uncorrected"] == row["n_population"]
+                assert row["automated_only"] == old["automated_only"] != ""
+                assert all(row[c] == "" for c in corrected_columns)
+            else:
+                # What the row is computed on, and what was left out of it, add up.
+                assert row["status"] == "partly_uncorrected" and row["dsl"] != ""
+                assert row["n_population"] + row["n_uncorrected"] == old["n_population"]
+                assert row["n_labelled"] < old["n_labelled"]
+
+    # Grounding, recomputed on alpha and beta alone - all three estimates on the same records.
+    kept = [
+        q
+        for q in world["queries"]
+        if q["record_uuid"] not in world["excluded"] and q["programme"] != "gamma"
+    ]
+    label = "unsupported_claim_present"
+    units = units_table(
+        kept,
+        [q["grounding_annotated"] for q in kept],
+        [q["human"]["grounding"][label] for q in kept],
+        [q["automated"]["grounding"][label] for q in kept],
+    )
+    groups = [("all", "all", None)] + [
+        ("language", level, pd.Series([q["language"] == level for q in kept]))
+        for level in sorted({q["language"] for q in kept})
+    ]
+    for subgroup, level, members in groups:
+        name = ("judge-grounding-corpus", "unsupported_claim_rate", subgroup, level)
+        row = row_of(cut, *name)
+        for column, value in expected(units, members).items():
+            assert close(float(row[column]), value), (subgroup, level, column)
+        assert row["n_population"] == (len(kept) if members is None else members.sum())
+        assert row["n_population"] < row_of(estimates, *name)["n_population"]
+    print(
+        f"cutoff {CUTOFF}: programmes below it automated-only and listed in the provenance; "
+        "whole-population and language rows match a pandas recomputation on the corrected "
+        "programmes alone; rows with nothing left are automated-only; no row dropped - ok"
+    )
+
+
 def check_own_folds(world: dict, root: Path, estimates: pd.DataFrame) -> None:
     """Without a fold file the script draws its own partition, seeded; a short file is refused."""
     exclude = ("--exclude", str(world["exclude_file"]))
@@ -994,6 +1115,27 @@ def main() -> int:
         check_exclusions_and_provenance(world, provenance, estimates, unfiltered)
         check_balance(world, balance)
         check_panels_and_programmes(world, root, unfiltered_provenance)
+
+        cut, _, cut_provenance = run(
+            world,
+            root / "cut",
+            "--exclude", str(world["exclude_file"]),
+            "--min-labelled", str(CUTOFF),
+        )  # fmt: skip
+        check_cutoff(world, estimates, cut, cut_provenance)
+
+        # 0 and 1 are the same setting: every programme with a label is corrected.
+        off, off_balance, _ = run(
+            world,
+            root / "off",
+            "--exclude", str(world["exclude_file"]),
+            "--min-labelled", "0",
+        )  # fmt: skip
+        unchanged = [c for c in off.columns if c != "min_labelled"]
+        assert off[unchanged].equals(estimates[unchanged]) and off_balance.equals(
+            balance
+        )
+        print("cutoff 0: the same estimates and balance table as cutoff 1 - ok")
 
         check_own_folds(world, root, estimates)
 

@@ -63,7 +63,7 @@ make eval-train                # train one evaluator (TASK= required; grounding 
 make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus)
 make eval-predict              # apply one evaluator (TASK= POPULATION= RUN_ID= BATCH_SIZE=; GPU host)
 make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION=; CPU box)
-make eval-dsl                  # dsl_metric_estimates.csv, dsl_balance.csv    (PREDICTION_IDS= EXCLUDE= FOLDS=; CPU box)
+make eval-dsl                  # dsl_metric_estimates.csv, dsl_balance.csv    (PREDICTION_IDS= EXCLUDE= MIN_LABELLED= FOLDS=; CPU box)
 make eval-model-metrics        # evaluator_metrics.csv                        (CPU-only)
 make eval-model-calibration    # evaluator_calibration.csv                    (GPU host)
 

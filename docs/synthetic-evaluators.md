@@ -166,10 +166,10 @@ Every column is defined in the [data dictionary](data-dictionary.md). What the n
 `make eval-dsl` combines the two sources the files above keep apart. The human labels are trustworthy and cover a sample; a surrogate's labels cover the whole curated corpus and are wrong by an unknown amount. Design-based supervised learning (Egami, Hinck, Stewart and Wei, "Using Imperfect Surrogates for Downstream Inference", NeurIPS 2023, arXiv 2306.04746) predicts every record's human value from its automated one and adds back, from the labelled sample, what that prediction gets wrong on average. `dsl_metric_estimates.csv` puts the human-only, automated-only and corrected estimate of every metric side by side, overall and by programme, intent and language.
 
 ```bash
-make eval-dsl PREDICTION_IDS="<dir> ..." EXCLUDE=<ids file> FOLDS=<folds csv>
+make eval-dsl PREDICTION_IDS="<dir> ..." EXCLUDE=<ids file> MIN_LABELLED=<n> FOLDS=<folds csv>
 ```
 
-`PREDICTION_IDS` names `corpus` prediction directories; each is corrected separately, so an evaluator and a judge for the same task sit in one file under their own `prediction_id`. Any directory holding a `predictions.csv` and a `predict_provenance.workspace.json` naming its task and population is read alike. `EXCLUDE` is a file of `record_uuid` or `query_id` values, one per line, removed from the population before anything is counted - for example the judge's few-shot examples. They are a fixed, hand-picked removal, not a random one: the estimates then describe the corpus without them. `FOLDS` is a CSV of `record_uuid`, `fold` naming a fold for every predicted record; leave it out and the script draws a seeded partition into five.
+`PREDICTION_IDS` names `corpus` prediction directories; each is corrected separately, so an evaluator and a judge for the same task sit in one file under their own `prediction_id`. Any directory holding a `predictions.csv` and a `predict_provenance.workspace.json` naming its task and population is read alike. `EXCLUDE` is a file of `record_uuid` or `query_id` values, one per line, removed from the population before anything is counted - for example the judge's few-shot examples. They are a fixed, hand-picked removal, not a random one: the estimates then describe the corpus without them. `MIN_LABELLED` is the cutoff described below; leave it out for the default of 30. `FOLDS` is a CSV of `record_uuid`, `fold` naming a fold for every predicted record; leave it out and the script draws a seeded partition into five.
 
 **What is computed.** The paper's estimator, for a mean:
 
@@ -185,20 +185,49 @@ Two things here are not the paper's, and are named wherever the numbers are:
 
 **What is estimated.** The metric in the population the curated corpus was drawn from - records like these, of which the corpus is one draw - and not the metric over the corpus as a fixed list. The intervals count the luck of which records are in the corpus as well as the luck of which were labelled. Read as statements about the corpus itself they are conservative: in simulation the reported standard error is about 1.4 times the actual spread with four records in ten labelled, and 1.8 times with six in ten. No finite-population correction is applied.
 
-**The correction is only as good as three conditions, none of which the script can verify.**
+**The correction is only as good as three conditions. The script cannot verify the first two, and acts on the third.**
 
 - **Labelling was random within programme x task.** Two checks, neither a proof. `dsl_balance.csv` compares labelled and unlabelled records on a few quantities fixed before labelling and sets each difference against what random labelling produces by chance (`smd_se`, `p_value`); it can contradict the assumption and cannot confirm it. Read the covariate rows, and the pooled row (`programme` = `all`) before any single programme: an `smd` above 0.1 turns up in half the rows by chance at 70 labelled records, and in most at 5. And for retrieval - where "labelled" means the whole panel was annotated, which may depend on how long the panel is - `dsl_pi_panel_size` is the corrected estimate under a second assumption, random within programme x panel-size half. A gap between it and `dsl` well beyond `dsl_se` says the answer depends on which assumption is made.
 - **Every record's automated value was made without its human label, and made the same way for all.** A fine-tuned evaluator's prediction for a record it was trained on is closer to the human label than its prediction elsewhere. The requirement on the prediction directory handed to `eval-dsl` is this: split **all** corpus records, labelled or not, into folds; for each fold, train on the labelled records of the other folds; predict **every** record of the fold, labelled or not, with that model; and pass that same partition as `FOLDS`, so that `g` is cross-fitted on it too. Out-of-fold predictions for the labelled records and one full model for the rest is not the same thing: the two sets of automated values then come from differently trained models, and what `g` learns on one does not carry over to the other. In simulation, adding the raw automated value's error back under that mix was biased by +0.003 to +0.007 on a rate of 0.27 to 0.37; with the fitted prediction the same simulation shows 0.000 to 0.003, at most 2.4 Monte Carlo standard errors - less, because the surrogate there is weak and the prediction leans on it little, and not nothing. The evaluators trained so far predict the corpus with one model that saw three quarters of the labelled records.
-- **Each programme has enough labelled records.** The estimate stays unbiased with few; its interval does not. In the simulation behind `tests/eval/check_dsl.py`, a nominal 95% interval covers 97% of the time with 60 labelled records in the largest programme and 87% with 8. A metric near 0 or 1 is worse off still: a normal interval for a proportion fails where a few dozen labelled records hold one or two of the rare outcome, or none. Read `n_labelled` per programme before quoting an interval.
+- **Each programme has enough labelled records.** The estimate stays unbiased with few; its interval does not, and `g` needs labelled records of a programme outside every fold. Hence the cutoff.
+
+**Only well-labelled programmes are corrected.** A programme with fewer than 30 labelled records for a task is outside the corrected population for that task. Three things follow, and each is written into the file:
+
+- **Every row describes the corrected programmes, not the corpus.** All three estimates on a row are computed on the same records, so they stay comparable with each other, and `g` is fitted on those programmes' labels alone. Where programmes were left out the row says `partly_uncorrected` and `n_uncorrected` counts their records. Quote such a row as "over the programmes with at least 30 labelled records", never as the corpus figure.
+- **A programme below the cutoff keeps its row, automated-only.** Status `below_min_labelled`, the automated estimate and its interval, no human-only and no corrected number: withholding those is the point.
+- **A task can have nothing to correct.** If every programme is below the cutoff, its `all` row is automated-only too.
+
+The provenance lists the programmes left out per prediction, with their labelled and population counts. `MIN_LABELLED=1` corrects every programme that has a label.
+
+**Where 30 comes from.** From simulation, not from the labels in hand. `tests/eval/sweep_dsl_min_labelled.py` gives the stratum holding 40% of a simulated population between 5 and 120 labelled units, the other strata 150 each, and measures how often the nominal 95% interval the script writes contains the truth: for that stratum's own row - the hardest case a cutoff lets through - and for the whole population. Each cell below is own row / whole population, over 600 simulated populations (Monte Carlo standard error about 0.01).
+
+| Labelled | Label rate near 0.3 | Per-query precision | Per-query hit near 0.8 | Rare label rate, 0.03 | Per-query hit near 0.94 |
+|---|---|---|---|---|---|
+| 5 | 0.87 / 0.90 | 0.92 / 0.93 | 0.82 / 0.82 | 0.51 / 0.76 | 0.25 / 0.55 |
+| 10 | 0.85 / 0.89 | 0.94 / 0.94 | 0.91 / 0.92 | 0.40 / 0.79 | 0.43 / 0.63 |
+| 20 | 0.89 / 0.93 | 0.96 / 0.97 | 0.92 / 0.92 | 0.45 / 0.79 | 0.67 / 0.76 |
+| 30 | 0.92 / 0.94 | 0.96 / 0.96 | 0.94 / 0.95 | 0.60 / 0.84 | 0.85 / 0.90 |
+| 40 | 0.92 / 0.94 | 0.94 / 0.95 | 0.94 / 0.95 | 0.68 / 0.86 | 0.92 / 0.92 |
+| 50 | 0.94 / 0.95 | 0.95 / 0.96 | 0.94 / 0.94 | 0.78 / 0.89 | 0.92 / 0.92 |
+| 80 | 0.94 / 0.94 | 0.94 / 0.96 | 0.93 / 0.95 | 0.92 / 0.93 | 0.91 / 0.94 |
+| 120 | 0.95 / 0.96 | 0.94 / 0.94 | 0.95 / 0.95 | 0.85 / 0.94 | 0.91 / 0.94 |
+
+30 is the smallest count swept at which the first three metrics reach 0.92 on both rows, 0.92 being the lower edge of what `check_dsl.py` accepts as an interval holding its level. The sweep asserts that the default still meets it.
+
+**What 30 does not buy.** The last two columns: a label so rare, or a hit rate so near 1, that thirty labelled records hold one or two of the rare outcome, or none. A normal interval for a proportion fails there whatever the estimator - the labelled sample's own interval, `human_only`'s, covers exactly as rarely in the sweep (0.60 and 0.84 for a programme's own row at 30) - and no cutoff a programme here could meet repairs it: the rare label is still at 0.85 to 0.92 with 80 to 120. **This is a limit of the interval, not of the correction or the cutoff.**
+
+So, for a metric whose `human_only` or `automated_only` sits within a few points of 0 or 1, read the interval of a programme row as too narrow; the whole-population rows are less affected (0.84 to 0.90 at 30, 0.93 to 0.94 from 80).
+
+The sweep also evaluates the same standard error taken to the logit scale, which keeps the interval inside 0 to 1 and is the form the paper's own moment equation, written for a logistic regression, would give. It does better near a bound - 0.74 and 0.86 for those two rows at 30, 0.90 and 0.97 at 80 - without reaching its level at 30 either, and it does not exist where the estimate is not strictly between 0 and 1, which for the rare label is one programme row in ten at 30. It is in the sweep as evidence and **not implemented in the estimator**; the file's intervals are the normal ones.
 
 **Reading it.**
 
 - **`ess_gain` near 1 is a result, not a fault.** It says the automated labels added nothing to the human ones - what a collapsed classifier gives, or one that varies without tracking the human label: the prediction learns to ignore it. In the checks a surrogate worth nothing reads 0.97 to 1.01, where adding its raw error back would have halved the labelled sample's worth.
-- **`partly_uncorrected` and `uncorrected_no_labels` mean what they say.** A programme with no labelled record cannot be corrected, so its records are left out of the row - out of all three estimates, which always describe the same records - and `n_uncorrected` says how many. A row with no labelled record at all carries the automated estimate and nothing else.
+- **`partly_uncorrected`, `below_min_labelled` and `uncorrected_no_labels` mean what they say.** A programme below the cutoff is left out of the row - out of all three estimates, which always describe the same records - and `n_uncorrected` says how many records that is. A row lying wholly in such programmes carries the automated estimate and nothing else: `below_min_labelled` if it has labels that were too few, `uncorrected_no_labels` if it has none - a programme never annotated for the task, or an intent no labelled record has.
 - **A blank interval is a statement.** It is withheld where every value behind the estimate is the same (all labelled values alike) and, for the human-only and corrected estimates, on a row with fewer than two labelled records. In each case a printed interval would be narrower than the truth, and `ess_gain` is blank with it.
 - **`evaluator_labels_incomplete` is the grounding gap again.** The fine-tuned grounding evaluator predicts three of five labels, so `grounding_presence_rate`, `citation_presence_rate` and `conditional_fabrication_rate` have no automated value to correct. Unlike the scoring path, the other two grounding metrics are estimated.
 
-The estimator is `scripts/eval/dsl_estimator.py`, a file-free module, checked by `tests/eval/check_dsl.py`: by hand, against a unit-at-a-time recomputation that refits `g`, and on simulated populations with a known truth. `tests/eval/check_dsl_adapters.py` checks the script end to end on a generated workspace. Both are plain scripts run with the workspace venv.
+The estimator is `scripts/eval/dsl_estimator.py`, a file-free module, checked by `tests/eval/check_dsl.py`: by hand, against a unit-at-a-time recomputation that refits `g`, and on simulated populations with a known truth. `tests/eval/check_dsl_adapters.py` checks the script end to end on a generated workspace, the cutoff included. Both are plain scripts run with the workspace venv, as is the sweep, which takes about three minutes and asserts that the script's default cutoff still meets its criterion.
 
 ### The evaluator metrics
 
