@@ -7,7 +7,7 @@ Evaluation-stage configs. Mirrors `configs/annotation/`.
 - `training/` — one YAML per task for `make eval-train`, plus a shared `_common.yaml`
   deep-merged underneath it, exactly as `annotation/querygen_specs/_runtime.yaml` composes
   with each spec. See [synthetic evaluators](../../docs/synthetic-evaluators.md).
-- `judge/` — the LLM-judge baseline for `make eval-judge`: a shared `_reference.yaml`
+- `judge/` - the LLM-judge baseline for `make eval-judge`: a shared `_reference.yaml`
   deep-merged under one YAML per judge, named variants in `_variants.yaml`, the German prompt
   scaffold and the few-shot ids. See
   [synthetic evaluators](../../docs/synthetic-evaluators.md#the-llm-judge).
