@@ -59,6 +59,8 @@
 #   make eval-predict TASK=retrieval POPULATION=annotated RUN_ID=<id>
 #   make eval-predict-inputs POPULATION=fold FOLD=0     # the held-out fold, labels stripped
 #   make eval-predict TASK=retrieval POPULATION=fold FOLD=0   # ...predicted by that run
+#   make eval-predict-inputs POPULATION=corpus-fold FOLD=0   # fold 0's share of the corpus
+#   make eval-predict TASK=retrieval POPULATION=corpus-fold FOLD=0 # ...by the same run
 #   make eval-score-synthetic POPULATION=annotated      # -> synthetic_metric_estimates.*.csv
 #   make eval-model-metrics                             # -> evaluator_metrics.csv
 #   make eval-model-calibration                         # -> evaluator_calibration.csv (GPU)
@@ -280,9 +282,9 @@ eval-audit-queries: ## Eval training: audit, what can straddle a split or a fold
 # There are no YAML configs here on purpose - population and evaluator run id are arguments,
 # because until the final run nothing is published for a pin to stand behind.
 
-eval-predict-inputs: ## Eval prediction: stage the unlabelled per-task CSVs -> data/eval-inputs/predict/<population>/ (POPULATION=annotated|corpus|fold; fold needs FOLD=<k>, takes REP=<r>, default 0, and writes predict/rep<r>-fold<k>/; EXPORTS=/CORPUS_DIR=/FOLDS= to override the source)
-	@case "$(POPULATION)" in annotated|corpus|fold) ;; *) \
-	  echo "usage: make eval-predict-inputs POPULATION=annotated|corpus, or fold with FOLD=<k> [REP=<r>]"; exit 2 ;; esac
+eval-predict-inputs: ## Eval prediction: stage the unlabelled per-task CSVs -> data/eval-inputs/predict/<population>/ (POPULATION=annotated|corpus|fold|corpus-fold; the two fold populations need FOLD=<k>, take REP=<r>, default 0, and write predict/rep<r>-<population><k>/; EXPORTS=/CORPUS_DIR=/FOLDS= to override the source)
+	@case "$(POPULATION)" in annotated|corpus|fold|corpus-fold) ;; *) \
+	  echo "usage: make eval-predict-inputs POPULATION=annotated|corpus, or fold|corpus-fold with FOLD=<k> [REP=<r>]"; exit 2 ;; esac
 	$(PY) scripts/eval/predict_evaluators.py predict-inputs --population $(POPULATION) \
 	  $(if $(EXPORTS),--exports $(EXPORTS),) $(if $(CORPUS_DIR),--corpus-dir $(CORPUS_DIR),) \
 	  $(if $(FOLD),--fold $(FOLD),) $(if $(REP),--rep $(REP),) \
@@ -295,15 +297,15 @@ eval-predict-inputs: ## Eval prediction: stage the unlabelled per-task CSVs -> d
 # POPULATION=testsplit is internal - `eval-model-calibration` stages a run's
 # own held-out split and predicts it in one pass. It is accepted here so that pass can be
 # repeated by hand, which needs RUN_ID to name the run the split was staged from.
-# POPULATION=fold is the one case where RUN_ID should be left out: it defaults
+# POPULATION=fold|corpus-fold is the one case where RUN_ID should be left out: it defaults
 # to the cross-fit run that held FOLD of repetition REP (default 0) out, at the repetition's
 # seed (SEED= for another) and the committed configuration, and any run that did not hold
 # that fold of that repetition out is refused.
-eval-predict: ## Eval prediction: one evaluator over one population -> data/eval/prediction_outputs/<run_id>-<population>/ (TASK=, POPULATION=annotated|corpus|fold|testsplit, FOLD=<k> and optionally REP=<r> SEED= with fold, RUN_ID=, BATCH_SIZE=)
+eval-predict: ## Eval prediction: one evaluator over one population -> data/eval/prediction_outputs/<run_id>-<population>/ (TASK=, POPULATION=annotated|corpus|fold|corpus-fold|testsplit, FOLD=<k> and optionally REP=<r> SEED= with fold|corpus-fold, RUN_ID=, BATCH_SIZE=)
 	@case "$(TASK)" in retrieval|grounding|generation) ;; *) \
-	  echo "usage: make eval-predict TASK=retrieval|grounding|generation POPULATION=annotated|corpus|fold (testsplit is internal - see make help)"; exit 2 ;; esac
-	@case "$(POPULATION)" in annotated|corpus|fold|testsplit) ;; *) \
-	  echo "usage: make eval-predict TASK=$(TASK) POPULATION=annotated|corpus, fold with FOLD=<k>, or testsplit with RUN_ID= (internal - staged by eval-model-calibration)"; exit 2 ;; esac
+	  echo "usage: make eval-predict TASK=retrieval|grounding|generation POPULATION=annotated|corpus|fold|corpus-fold (testsplit is internal - see make help)"; exit 2 ;; esac
+	@case "$(POPULATION)" in annotated|corpus|fold|corpus-fold|testsplit) ;; *) \
+	  echo "usage: make eval-predict TASK=$(TASK) POPULATION=annotated|corpus, fold|corpus-fold with FOLD=<k>, or testsplit with RUN_ID= (internal - staged by eval-model-calibration)"; exit 2 ;; esac
 	$(PY) scripts/eval/predict_evaluators.py predict $(TASK) --population $(POPULATION) \
 	  $(if $(RUN_ID),--evaluator-run-id $(RUN_ID),) $(if $(BATCH_SIZE),--batch-size $(BATCH_SIZE),) \
 	  $(if $(FOLD),--fold $(FOLD),) $(if $(REP),--rep $(REP),) $(if $(SEED),--seed $(SEED),) \

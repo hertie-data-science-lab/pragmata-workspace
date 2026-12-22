@@ -7,7 +7,8 @@ population it describes. Inference needs the same environment training does, so 
 on the GPU box; the staging subcommand is CPU-only. See
 [Synthetic evaluators](../../docs/synthetic-evaluators.md).
 
-Three populations answer the published questions, and a fourth is internal:
+Two populations answer the published questions, two are the folds they are cross-fitted
+from, and a fifth is internal:
 
 - `annotated` - the same rows the human-label metrics were scored on, pooled from the frozen
   canonical export with the labels stripped. Predicting these is what makes evaluator output
@@ -18,13 +19,17 @@ Three populations answer the published questions, and a fourth is internal:
   folds: the items whose queries the run that held fold k of that repetition out never
   trained on. Predicting each fold with its own run, and only with it, is what gives
   every annotated item an out-of-fold prediction.
+- `corpus-fold` - one fold's share of the corpus, predicted by the same run, so that no
+  corpus item is predicted by a model trained on its own query. A population of its own
+  and never `corpus`: a fifth of the corpus must not be found where the corpus is looked
+  for.
 - `testsplit` - a run's own held-out split, staged by `evaluator_report.py calibration` rather
   than by `predict-inputs`, and re-predicted only for the per-item probabilities the
   reliability curves need. A manual re-run must name the run the split was staged from.
 
-A fold run predicts `fold` and nothing else; a single-model run predicts the other three
-and never that one. ec.resolve_evaluator_run and ec.resolve_fold_run hold that line, from
-each run's own training record.
+A fold run predicts `fold` and `corpus-fold` and nothing else; a single-model run predicts
+the other three and never those two. ec.resolve_evaluator_run and ec.resolve_fold_run hold
+that line, from each run's own training record.
 
 Prediction has no YAML configs, deliberately: population and evaluator run id are CLI
 arguments, because until the final run there are no published numbers for a pin to stand
@@ -36,6 +41,8 @@ Usage:
   scripts/eval/predict_evaluators.py predict-inputs --population fold --fold 0
   scripts/eval/predict_evaluators.py predict retrieval --population fold --fold 0
   scripts/eval/predict_evaluators.py predict retrieval --population fold --fold 0 --rep 1
+  scripts/eval/predict_evaluators.py predict-inputs --population corpus-fold --fold 0
+  scripts/eval/predict_evaluators.py predict retrieval --population corpus-fold --fold 0
 """
 
 from __future__ import annotations
@@ -67,7 +74,10 @@ PREDICT_INPUTS = ws.DATA_DIR / "eval-inputs" / "predict"
 # Populations `predict-inputs` builds. `testsplit` is a fourth one that `predict` accepts but
 # this subcommand does not build: evaluator_report.py stages it per run from that run's own
 # held-out split, which is a property of a training run rather than of the corpus.
-STAGED_POPULATIONS = ("annotated", "corpus", "fold")
+STAGED_POPULATIONS = ("annotated", "corpus", "fold", "corpus-fold")
+# The two that are one fold of a cross-fit: staged per fold, predicted only by the run that
+# held that fold out.
+FOLD_POPULATIONS = ("fold", "corpus-fold")
 PREDICT_POPULATIONS = (*STAGED_POPULATIONS, "testsplit")
 
 # See train_evaluators.py's own note: set here rather than left to the Makefile so a direct
@@ -175,11 +185,12 @@ def _check_text_columns(frame: pd.DataFrame, task: str, source: str) -> None:
 
 
 def _population_dir(population: str, fold: int | None, rep: int = 0) -> Path:
-    """Where a population is staged. `fold` is K populations per repetition of the folds,
-    so each gets its own leaf, named for both."""
-    return PREDICT_INPUTS / (
-        f"rep{rep}-fold{fold}" if population == "fold" else population
-    )
+    """Where a population is staged. A fold population gets one leaf per fold of each
+    repetition of the folds: `rep<r>-fold<k>` for the annotated population's,
+    `rep<r>-corpus-fold<k>` for the corpus's."""
+    if population in FOLD_POPULATIONS:
+        return PREDICT_INPUTS / f"rep{rep}-{population}{fold}"
+    return PREDICT_INPUTS / population
 
 
 def stage_annotated(
@@ -357,7 +368,12 @@ def _corpus_pin_records(paths: list[Path]) -> list[dict]:
     return records
 
 
-def stage_corpus(corpus_dir: Path) -> int:
+def stage_corpus(
+    corpus_dir: Path,
+    fold: int | None = None,
+    folds_path: Path | None = None,
+    rep: int = 0,
+) -> int:
     """Stage the curated corpus as unlabelled per-task CSVs.
 
     The text columns are built the way pragmata builds the Argilla fields at annotation
@@ -377,7 +393,24 @@ def stage_corpus(corpus_dir: Path) -> int:
     is the same set that could have been annotated - a record the contract rejects (a query
     whose retrieval returned no chunks, say) could never have reached Argilla either. Rejects
     are counted and recorded rather than silently dropped, and an all-reject file is fatal.
+
+    With ``fold`` only that fold's records are staged, as population `corpus-fold` under
+    `rep<r>-corpus-fold<k>/` - never as `corpus`, which is the whole of it. Every
+    curated record has a fold in every repetition of the folds - the assignment's where
+    its record or its query was annotated, a hash of the repetition's seed and its query
+    otherwise (ec.corpus_fold_resolver) - so the K staged files of one repetition
+    partition the corpus population, and a record's items are in one fold in all three
+    tasks. Predicting each with the run that held that fold out gives a corpus prediction
+    in which no item was scored by a model trained on its query.
     """
+    resolve = assignment = None
+    if fold is not None:
+        resolve, assignment = ec.corpus_fold_resolver(folds_path, rep)
+        if fold not in range(assignment["k"]):
+            raise SystemExit(
+                f"--fold {fold} is outside this assignment's 0..{assignment['k'] - 1}."
+            )
+    record_fold: dict[str, tuple[int, str]] = {}
     # Loaded through pragmata rather than re-derived: the record identity and the field
     # mapping are its decisions, and a workspace copy of either would drift silently. Also
     # pins which pragmata answered into the sidecar, as every other stage does.
@@ -430,6 +463,8 @@ def stage_corpus(corpus_dir: Path) -> int:
                 continue
             valid += 1
             record_uuid = derive_record_uuid(pair)
+            if resolve is not None:
+                record_fold[record_uuid] = resolve(record_uuid, pair.query)
             query_id = record.get("query_id", "")
             rows["grounding"].append(
                 {
@@ -507,11 +542,26 @@ def stage_corpus(corpus_dir: Path) -> int:
                 f"  {task}: dropped {before - len(frame)} duplicate item(s)",
                 file=sys.stderr,
             )
+        if fold is not None:
+            frame = frame[frame["record_uuid"].map(lambda u: record_fold[u][0]) == fold]
         _check_text_columns(frame, task, f"{task} (corpus)")
         staged[task] = frame
 
+    fold_fields: dict = {}
+    if fold is not None:
+        in_fold = [source for f, source in record_fold.values() if f == fold]
+        fold_fields = {
+            "fold": fold,
+            **assignment,
+            # How this fold's records came by it: listed in the assignment (their record
+            # or their query was annotated) or hashed from the query (never annotated).
+            "n_records_fold_from_assignment": in_fold.count("assignment"),
+            "n_records_fold_from_hash": in_fold.count("hash"),
+        }
+
     for task, frame in staged.items():
-        target = PREDICT_INPUTS / "corpus" / f"{task}.csv"
+        population = "corpus" if fold is None else "corpus-fold"
+        target = _population_dir(population, fold, rep) / f"{task}.csv"
         write_staged(
             target,
             frame,
@@ -519,7 +569,8 @@ def stage_corpus(corpus_dir: Path) -> int:
                 "inputs": used_paths,
                 "pragmata_src": src_root,
                 "task": task,
-                "population": "corpus",
+                "population": population,
+                **fold_fields,
                 "programmes": programmes,
                 "excluded_programmes": sorted(ec.EXCLUDED_PROGRAMMES),
                 "corpus_dir": str(
@@ -562,17 +613,20 @@ def staged_csv(
     population, and the directory name alone is not evidence of what is in it.
 
     The freeze check applies to the annotated population and its folds, because they are
-    the ones pooled from the export. The corpus population's own provenance is the per-source
-    sha256s and the curation-pin comparison in its sidecar, which staging records and this
-    echoes. `testsplit` is staged per run rather than by a make target, so its hint says so.
+    pooled from the export, and to a fold's share of the corpus, which carries the freeze of
+    the assignment that cut it (ec.corpus_fold_resolver). The whole corpus has no freeze: its
+    provenance is the per-source sha256s and the curation-pin comparison in its sidecar, which
+    staging records and this echoes. `testsplit` is staged per run rather than by a make
+    target, so its hint says so.
 
-    A `fold` population is additionally checked against the assignment that cut it, and
-    for the repetition and fold it claims - see ec.require_current_folds.
+    The two fold populations are additionally checked against the assignment that cut
+    them, and for the repetition and fold they claim: see ec.require_current_folds.
     """
     path = _population_dir(population, fold, rep) / f"{task}.csv"
-    if population == "fold":
+    if population in FOLD_POPULATIONS:
         rebuild = (
-            f"  Run `make eval-predict-inputs POPULATION=fold FOLD={fold} REP={rep}`."
+            f"  Run `make eval-predict-inputs POPULATION={population} FOLD={fold} "
+            f"REP={rep}`."
         )
     elif population in STAGED_POPULATIONS:
         rebuild = f"  Run `make eval-predict-inputs POPULATION={population}`."
@@ -584,10 +638,10 @@ def staged_csv(
         path,
         rebuild=rebuild,
         population=population,
-        check_freeze=population in ("annotated", "fold"),
+        check_freeze=population in ("annotated", *FOLD_POPULATIONS),
         allow_noncanonical=allow_noncanonical,
     )
-    if population == "fold":
+    if population in FOLD_POPULATIONS:
         ec.require_current_folds(sidecar, path, rep, fold, rebuild)
     return path, sidecar
 
@@ -617,12 +671,13 @@ def check_fold_run(sidecar: dict, csv_path: Path, run) -> None:
 
     This is the guard the whole cross-fit rests on. A fold's items are out-of-sample for
     exactly one kind of run - one trained on the other folds of the SAME repetition of
-    the SAME assignment - and
-    in-sample for every other, the single-split evaluators included. Nothing about the
-    output would show the difference: the directory would be named for the fold and hold
-    predictions the model had memorised. So the run's own training record has to say that
-    it held this fold out, in this repetition, under this assignment, before it is
-    applied.
+    the SAME assignment - and in-sample for every other, the single-split evaluators
+    included. A fold's share of the corpus is held to it as well: most of its items were
+    never annotated, but those that were are the ones the corrected estimates rest on.
+    Nothing about the output would show the difference: the directory would be named for
+    the fold and hold predictions the model had memorised. So the run's own training
+    record has to say that it held this fold out, in this repetition, under this
+    assignment, before it is applied.
 
     The run also has to BE the run its directory is named for. Its id is recomputed from
     the repetition, fold, seed and configuration in its record
@@ -733,7 +788,7 @@ def predict(
     # wrong for a published one, and the difference has to be visible in the run log rather
     # than inferred from the absence of a flag.
     origin = "given" if evaluator_run_id else "resolved as the latest for this task"
-    if population == "fold":
+    if population in FOLD_POPULATIONS:
         if evaluator_run_id is None:
             # The run at the committed configuration, of this repetition and at its
             # seed (or the one asked for) - derived, never looked for, so a run of
@@ -756,7 +811,7 @@ def predict(
     # named after the predicting run and would hold another run's split.
     if population == "testsplit":
         check_testsplit_run(sidecar, csv_path, run.run_id)
-    if population == "fold":
+    if population in FOLD_POPULATIONS:
         check_fold_run(sidecar, csv_path, run)
 
     final_dir = ec.PREDICTION_OUTPUTS / f"{run.run_id}-{population}"
@@ -870,7 +925,7 @@ def predict(
             )
             if sidecar.get(key) is not None
         },
-        # For the fold population: what the predicting run held out and what it
+        # For the two fold populations: what the predicting run held out and what it
         # was, copied from its training record once check_fold_run has accepted it. This
         # is what lets K of these directories be checked against each other on a
         # machine that holds the predictions and not the checkpoints.
@@ -887,7 +942,7 @@ def predict(
                     "config_sha256",
                 )
             }
-            if population == "fold"
+            if population in FOLD_POPULATIONS
             else None
         ),
         predict_kwargs=predict_kwargs,
@@ -929,7 +984,7 @@ def main() -> int:
         "--fold",
         type=int,
         default=None,
-        help="Which fold to stage; required with --population fold, refused otherwise.",
+        help="Which fold to stage: required with --population fold or corpus-fold.",
     )
     inputs_parser.add_argument(
         "--rep",
@@ -962,8 +1017,8 @@ def main() -> int:
         choices=list(PREDICT_POPULATIONS),
         required=True,
         help=(
-            "annotated|corpus|fold are staged by predict-inputs; fold needs --fold. "
-            "testsplit is internal: "
+            "annotated|corpus|fold|corpus-fold are staged by predict-inputs; the two "
+            "fold populations need --fold. testsplit is internal: "
             "evaluator_report.py calibration stages a run's own held-out split and predicts "
             "it in one pass, so a manual re-run must pass the --evaluator-run-id that split "
             "was staged from."
@@ -973,7 +1028,7 @@ def main() -> int:
         "--fold",
         type=int,
         default=None,
-        help="Which fold to predict; required with --population fold, refused otherwise.",
+        help="Which fold to predict: required with --population fold or corpus-fold.",
     )
     predict_parser.add_argument(
         "--rep",
@@ -986,7 +1041,7 @@ def main() -> int:
         type=int,
         default=None,
         help=(
-            "With --population fold: which seed's run to apply. Default: the seed of "
+            "With a fold population: which seed's run to apply. Default: the seed of "
             "the fold's repetition, which is what its run trains at."
         ),
     )
@@ -997,9 +1052,9 @@ def main() -> int:
             "Evaluator training run to apply. Default: the latest single-model run for this "
             "task, printed and recorded. Pass it explicitly for anything published - "
             "'latest' is a property of the box, not of the numbers. A fold run is refused. "
-            "With --population fold the default is the run that held --fold of --rep "
-            "out at the repetition's seed and the committed configuration, and any run "
-            "given must have held that fold out."
+            "For the two fold populations the default is the run that held --fold of "
+            "--rep out at the repetition's seed and the committed configuration, and "
+            "any run given must have held that fold out."
         ),
     )
     predict_parser.add_argument(
@@ -1028,17 +1083,21 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-    if (args.population == "fold") != (args.fold is not None):
-        parser.error("--fold goes with --population fold, and only with it")
+    if (args.population in FOLD_POPULATIONS) != (args.fold is not None):
+        parser.error("--fold goes with --population fold or corpus-fold, and only them")
     if getattr(args, "seed", None) is not None and args.fold is None:
-        parser.error("--seed selects a fold run: it goes with --population fold")
+        parser.error("--seed selects a fold run: it goes with a fold population")
     if args.rep is not None and args.fold is None:
-        parser.error("--rep names a repetition of the folds: it goes with --fold")
+        parser.error(
+            "--rep names a repetition of the folds: it goes with a fold population"
+        )
     rep = args.rep or 0
 
     if args.command == "predict-inputs":
-        if args.population == "corpus":
-            return stage_corpus(ec.resolve_corpus_dir(args.corpus_dir))
+        if args.population in ("corpus", "corpus-fold"):
+            return stage_corpus(
+                ec.resolve_corpus_dir(args.corpus_dir), args.fold, args.folds, rep
+            )
         return stage_annotated(
             ec.resolve_exports(args.exports), args.fold, args.folds, rep
         )

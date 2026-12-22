@@ -1235,6 +1235,147 @@ def check_fold_staging(exports: Path, folds_path: Path) -> None:
     )
 
 
+N_UNANNOTATED = 40  # corpus-only queries per programme
+
+
+def write_corpus(root: Path) -> None:
+    """A curated corpus around the synthetic export: every annotated question, plus
+    questions nobody annotated, every fourth of those answered twice.
+
+    Its records are new ones - pragmata derives their identity from the text - so they
+    meet the assignment through the query, as an unannotated answer to an annotated
+    question does.
+    """
+    root.mkdir(parents=True)
+    for programme, n_queries in PROGRAMMES.items():
+        queries = [f"Frage {i} zu {programme}?" for i in range(n_queries)]
+        queries += [f"Unbefragt {j} zu {programme}?" for j in range(N_UNANNOTATED)]
+        queries += [
+            f"Unbefragt {j} zu {programme}?" for j in range(0, N_UNANNOTATED, 4)
+        ]
+        lines = []
+        for n, query in enumerate(queries):
+            lines.append(
+                json.dumps(
+                    {
+                        "query": query,
+                        "answer": f"Antwort {n} ({programme})",
+                        "context_set": f"Kontext {n}",
+                        "language": "de",
+                        "query_id": f"{programme}-{n}",
+                        "chunks": [
+                            {
+                                "chunk_id": f"{programme}-{n}-{rank}",
+                                "doc_id": "d",
+                                "chunk_rank": rank,
+                                "text": f"Abschnitt {rank}",
+                            }
+                            for rank in (1, 2)
+                        ],
+                    }
+                )
+            )
+        (root / f"{programme}{ec.CURATED_SUFFIX}").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+
+
+def check_corpus_folds(exports: Path, folds_path: Path) -> None:
+    corpus_dir = ws.DATA_DIR / "corpus"
+    folds = ec.load_folds(folds_path)[0]
+    query_fold = dict(zip(folds["query_key"], folds["fold"]))
+
+    def hashed(query: str, rep: int = 0) -> int:
+        """Where a never-annotated query falls: by the repetition's seed and its key."""
+        dealt = hashlib.sha256(f"{SEED + rep}\t{ec.query_key(query)}".encode())
+        return int(dealt.hexdigest(), 16) % K
+
+    # A listed record keeps its fold whatever its query says; an unlisted answer to a
+    # listed question follows the question; anything else is hashed from its query.
+    resolve, fields = ec.corpus_fold_resolver(folds_path, 0)
+    assert (fields["rep"], fields["rep_seed"]) == (0, SEED)
+    row = folds.iloc[0]
+    assert resolve(row["record_uuid"], "eine ganz andere Frage") == (
+        row["fold"],
+        "assignment",
+    )
+    assert resolve("unlisted", "  FRAGE 3  zu alpha? ") == (
+        query_fold[ec.query_key("Frage 3 zu alpha?")],
+        "assignment",
+    )
+    assert resolve("unlisted", "Unbefragt 0 zu alpha?") == (
+        hashed("Unbefragt 0 zu alpha?"),
+        "hash",
+    )
+    # Another repetition is another deal of the whole corpus: the listed records by its
+    # own column, the never-annotated ones by its own seed.
+    other, other_fields = ec.corpus_fold_resolver(folds_path, 1)
+    assert (other_fields["rep"], other_fields["rep_seed"]) == (1, SEED + 1)
+    of_rep = ec.load_folds(folds_path, 1)[0]
+    for record_uuid, fold in zip(of_rep["record_uuid"], of_rep["fold"]):
+        assert other(record_uuid, "eine ganz andere Frage") == (fold, "assignment")
+    unasked = [f"Unbefragt {i} zu alpha?" for i in range(N_UNANNOTATED)]
+    assert all(other("unlisted", q) == (hashed(q, 1), "hash") for q in unasked)
+    assert [other("unlisted", q) for q in unasked] != [
+        resolve("unlisted", q) for q in unasked
+    ]
+
+    assert pe.stage_annotated(exports) == 0  # only so that nothing else is missing
+    assert pe.stage_corpus(corpus_dir) == 0
+    whole = {t: pd.read_csv(pe.staged_csv(t, "corpus")[0]) for t in ec.TASKS}
+    parts = {t: [] for t in ec.TASKS}
+    n_hashed = 0
+    for fold in range(K):
+        assert pe.stage_corpus(corpus_dir, fold, folds_path) == 0
+        for task in ec.TASKS:
+            path, sidecar = pe.staged_csv(task, "corpus-fold", fold)
+            assert path.parent.name == f"rep0-corpus-fold{fold}"
+            assert sidecar["population"] == "corpus-fold" and sidecar["fold"] == fold
+            assert (sidecar["rep"], sidecar["rep_seed"]) == (0, SEED)
+            assert sidecar["folds_sha256"] == ws.sha256_file(folds_path)
+            # A corpus share has no export of its own: it carries its assignment's freeze.
+            assert sidecar["freeze_date"] == ec.FREEZE_DATE
+            assert sidecar["export_sha256"] == ec.export_sha256(exports)
+            parts[task].append(pd.read_csv(path))
+        # Every row with a query is in the fold its query dictates...
+        generation = parts["generation"][-1]
+        for query in generation["query"]:
+            assert query_fold.get(ec.query_key(query), hashed(query)) == fold, query
+        # ...and a record is in one fold in all three tasks, grounding included.
+        records = set(generation["record_uuid"])
+        assert set(parts["grounding"][-1]["record_uuid"]) == records
+        assert set(parts["retrieval"][-1]["record_uuid"]) == records
+        assert sidecar["n_records_fold_from_assignment"] + sidecar[
+            "n_records_fold_from_hash"
+        ] == len(records)
+        n_hashed += sidecar["n_records_fold_from_hash"]
+    assert n_hashed == len(PROGRAMMES) * (N_UNANNOTATED + N_UNANNOTATED // 4)
+
+    # The K corpus folds are the corpus population, each item once.
+    for task in ec.TASKS:
+        together = pd.concat(parts[task])
+        assert len(together) == len(whole[task]) == len(_item_ids(together, task))
+        assert _item_ids(together, task) == _item_ids(whole[task], task)
+        assert min(len(part) for part in parts[task]) > 0
+
+    # A share of another repetition is staged beside the primary one's, under its own
+    # name, and holds that repetition's fold of the corpus.
+    assert pe.stage_corpus(corpus_dir, 0, folds_path, rep=1) == 0
+    rep_query_fold = dict(zip(of_rep["query_key"], of_rep["fold"]))
+    for task in ec.TASKS:
+        path, sidecar = pe.staged_csv(task, "corpus-fold", 0, rep=1)
+        assert path.parent.name == "rep1-corpus-fold0"
+        assert (sidecar["rep"], sidecar["fold"]) == (1, 0)
+        assert sidecar["rep_seed"] == SEED + 1
+        primary = pd.read_csv(pe.staged_csv(task, "corpus-fold", 0)[0])
+        pd.testing.assert_frame_equal(primary, parts[task][0])
+        assert _item_ids(pd.read_csv(path), task) != _item_ids(primary, task)
+    for query in pd.read_csv(pe.staged_csv("generation", "corpus-fold", 0, rep=1)[0])[
+        "query"
+    ]:
+        assert rep_query_fold.get(ec.query_key(query), hashed(query, 1)) == 0, query
+
+
 def _stand_in_tlmtc(calls: dict) -> types.ModuleType:
     """A `tlmtc` that trains and predicts nothing, and checks what it was handed.
 
@@ -1388,6 +1529,15 @@ def check_fold_runs(exports: Path, folds_path: Path) -> None:
             "config_sha256": identity.config_sha256,
         }
 
+        # The same run takes its fold of the corpus, filed beside the other folds' shares.
+        final = pe.predict(task, "corpus-fold", fold=1, use_cpu=True)
+        assert final.name == f"{run_id}-corpus-fold"
+        assert calls["predict"]["run_id"] == run_id
+        record = json.loads((final / "predict_provenance.workspace.json").read_text())
+        assert record["population"] == "corpus-fold"
+        assert record["evaluator_run_id"] == run_id
+        assert record["input_provenance"]["fold"] == 1
+
     # A run of another repetition trains at THAT repetition's seed, on that repetition's
     # fold, under an id that names both: the repetition's seed reaches every place one is
     # read without being asked for.
@@ -1454,6 +1604,12 @@ def check_fold_runs(exports: Path, folds_path: Path) -> None:
         "has seen these items",
     )
     _refuses(lambda: pe.predict("generation", "fold", fold=2), "generation-rep0-fold2")
+    _refuses(
+        lambda: pe.predict(
+            "generation", "corpus-fold", fold=2, evaluator_run_id=first.run_id
+        ),
+        "has seen these items",
+    )
 
 
 def check_fold_guards(exports: Path, folds_path: Path, pooled, base: Path) -> None:
@@ -1504,11 +1660,15 @@ def check_fold_guards(exports: Path, folds_path: Path, pooled, base: Path) -> No
     _write_assignment(folds_path.parent, exports, seed=SEED + 1)
     _refuses(lambda: te._training_csv("retrieval", 0), "folds moved after staging")
     _refuses(lambda: pe.staged_csv("retrieval", "fold", 0), "folds moved after staging")
+    _refuses(
+        lambda: pe.staged_csv("retrieval", "corpus-fold", 0),
+        "folds moved after staging",
+    )
 
 
 @contextlib.contextmanager
 def scratch_workspace(pooled, corpus):
-    """A generated workspace under data/ (gitignored): an export tree and an
+    """A generated workspace under data/ (gitignored): an export tree, a corpus and an
     assignment, with the scripts' path constants pointed at it. Yields (base, exports,
     folds_path); everything is removed and the constants restored afterwards.
 
@@ -1528,6 +1688,7 @@ def scratch_workspace(pooled, corpus):
     )
     try:
         write_export_tree(pooled, exports)
+        write_corpus(base / "corpus")
         ec.FROZEN_EXPORTS = exports
         ws.DATA_DIR = base
         folds_path = _write_assignment(base / "folds", exports, corpus)
@@ -1552,6 +1713,7 @@ def check_fold_pipeline(pooled, corpus) -> None:
     with scratch_workspace(pooled, corpus) as (base, exports, folds_path):
         for name, check in {
             "fold staging partitions the pool": check_fold_staging,
+            "every corpus record has a fold": check_corpus_folds,
             "fold runs, up to the tlmtc call": check_fold_runs,
         }.items():
             check(exports, folds_path)
@@ -1571,6 +1733,14 @@ def check_redrawn_fold_run(exports: Path, folds_path: Path) -> None:
     sidecar = ec.load_folds(folds_path)[1]
     assert sidecar["draws"][0]["n_rejected"] > 0
     assert sidecar["deal_seeds"][0] != SEED == ec.rep_seed(sidecar, 0)
+    # A never-annotated record falls by the repetition's own seed, not by the seed of the
+    # draw that was kept: a rejected draw moves no part of the unannotated corpus.
+    resolve, fields = ec.corpus_fold_resolver(folds_path, 0)
+    assert fields["rep_seed"] == SEED
+    for i in range(N_UNANNOTATED):
+        query = f"Unbefragt {i} zu alpha?"
+        dealt = hashlib.sha256(f"{SEED}\t{ec.query_key(query)}".encode())
+        assert resolve("unlisted", query) == (int(dealt.hexdigest(), 16) % K, "hash")
     assert te.combine_fold(exports, K - 1, folds_path) == 0
     heldout = pd.read_csv(te._fold_dir(0, K - 1) / f"{task}.heldout.csv")
     assert heldout[f"label_{label}"].nunique() == 2

@@ -27,8 +27,8 @@ says how much of it lies ACROSS folds, which is what a cross-fit can leak throug
   similar by character-trigram Jaccard, at each of THRESHOLDS. A reworded question, a typo
   or a dropped word is one question to a reader and two to the key;
 - **query text, export against corpus** - for records that have both, how many read
-  differently, raw and under the key. The folds key a record by its export text where
-  the export has one and by its corpus text where it does not;
+  differently, raw and under the key. The folds key an annotated record by one and an
+  unannotated corpus record by the other;
 - **grounding records sharing an answer or a context set** - a grounding item has no query
   in it at all: its text IS the answer and the context set, so two records sharing one
   share model input whatever their queries are;
