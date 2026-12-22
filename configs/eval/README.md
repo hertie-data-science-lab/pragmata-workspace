@@ -7,6 +7,10 @@ Evaluation-stage configs. Mirrors `configs/annotation/`.
 - `training/` — one YAML per task for `make eval-train`, plus a shared `_common.yaml`
   deep-merged underneath it, exactly as `annotation/querygen_specs/_runtime.yaml` composes
   with each spec. See [synthetic evaluators](../../docs/synthetic-evaluators.md).
+- `judge/` — the LLM-judge baseline for `make eval-judge`: a shared `_reference.yaml`
+  deep-merged under one YAML per judge, named variants in `_variants.yaml`, the German prompt
+  scaffold and the few-shot ids. See
+  [synthetic evaluators](../../docs/synthetic-evaluators.md#the-llm-judge).
 
 **How much of this is validated, exactly.** The merged mapping is passed to
 `pragmata.api.eval.train_evaluator` as keyword arguments, so the two levels behave differently:
@@ -45,3 +49,24 @@ run actually used is recorded per run instead, in `predict_provenance.workspace.
 prediction directory - population, evaluator run id and whether it was given or resolved, the
 staged input CSV with its sha256, and the freeze date or curated-corpus pin outcomes behind it.
 See [synthetic evaluators](../../docs/synthetic-evaluators.md).
+
+**The judge, unlike prediction, does have configs here**, because a judge run is a new pin
+rather than a use of one: which model answered, what it was told and how it was asked decide
+the numbers, and none of that exists anywhere else. So `judge/` is read the way `training/`
+is - values behind reported numbers, not operator knobs:
+
+- `_reference.yaml` is what every judge shares, and a per-judge file may only name its model
+  and endpoint on top. Judges are compared side by side; a setting restated per judge is a
+  setting that can drift between them.
+- A variant changes one thing for any judge and names the output directory, so a variant
+  cannot be run by editing a file in place and filed under the reference's name.
+- The merged key set is checked exactly - an unknown key in any layer fails. `extra_body` is
+  the one unvalidated passthrough, merged into the request as is.
+- The files carry environment variable *names* for the endpoint and key, never values.
+- `prompt.de.yaml` holds every sentence of the prompt that is not an annotator document or
+  imported from the annotation UI. Its one rule: mechanics and facts the annotators already
+  had, no label definitions of our own. Its `context` paragraph is a draft pending review.
+
+What each run actually used - the merged configuration, the model id the endpoint returned,
+and the hash of every file above - is in `predict_provenance.workspace.json` in its
+prediction directory.
