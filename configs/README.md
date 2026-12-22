@@ -1,7 +1,6 @@
 # configs/
 
-Committed configuration and specs for the pipeline. Full tree in the root
-[README Layout](../README.md#layout).
+Committed configuration and specs for the pipeline.
 
 - `settings.conf` - workspace-global operational tunables (loaded by all scripts).
 - `annotation/domains/*.yaml` - per-domain pragmata annotation task configs.
