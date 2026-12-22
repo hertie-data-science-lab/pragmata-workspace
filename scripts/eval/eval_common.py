@@ -1309,31 +1309,70 @@ def _json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _evaluator_run(run_id: str, meta: dict) -> SimpleNamespace:
-    """One evaluator run's identity, from BOTH sidecars a completed run leaves behind.
+# The record train_evaluators.py leaves in every run directory. Named here because run
+# resolution reads it: it is the only place a run says whether it is one fold of a cross-fit.
+TRAIN_RECORD = "train_provenance.workspace.json"
 
-    The two say different things and callers need both. pragmata's
+
+def _evaluator_run(run_id: str, meta: dict) -> SimpleNamespace:
+    """One evaluator run's identity, from the sidecars a completed run leaves behind.
+
+    They say different things and callers need all of them. pragmata's
     ``pragmata_train.meta.json`` carries run_id, task and a timestamp - which is what run
     selection turns on. tlmtc's ``train_run_meta.json`` carries the model side, of which
     ``label_names`` is the load-bearing field downstream: a task can be trained on fewer
     labels than it has (TRAINED_LABELS), so what a prediction can possibly contain (and therefore whether it is scoreable at
     all) is decided there rather than by the task. Absent rather than empty when the file is
     missing, so a caller can tell "no labels" from "cannot say".
+
+    This workspace's own ``train_provenance.workspace.json`` carries what the data was:
+    ``fold`` is null for a single-model run and the held-out fold for a run of a cross-fit.
+    That field - not the run's name - is what makes a run a fold run. ``train_record`` is
+    None when the file is missing, which is a third state: a run that cannot say.
     """
     run_dir = TRAIN_OUTPUTS / run_id
     tlmtc_meta_path = run_dir / "train_run_meta.json"
     tlmtc_meta = _json(tlmtc_meta_path) if tlmtc_meta_path.is_file() else {}
+    record_path = run_dir / TRAIN_RECORD
+    train_record = _json(record_path) if record_path.is_file() else None
     return SimpleNamespace(
         run_id=run_id,
         run_dir=run_dir,
         meta=meta,
         tlmtc_meta=tlmtc_meta,
         label_names=tlmtc_meta.get("label_names"),
+        train_record=train_record,
+        fold=None if train_record is None else train_record.get("fold"),
+    )
+
+
+def _named_run(task: str, run_id: str) -> SimpleNamespace:
+    """An explicitly named run, checked to exist and to be for this task."""
+    meta_path = TRAIN_OUTPUTS / run_id / "pragmata_train.meta.json"
+    if not meta_path.is_file():
+        raise SystemExit(
+            f"no evaluator run {run_id!r}: {meta_path} does not exist.\n"
+            "  Trained runs live under data/eval/train_outputs/<run_id>/; on the CPU box\n"
+            "  pull them first (make transfer-pull PREFIX=checkpoints)."
+        )
+    meta = _json(meta_path)
+    if meta.get("task") != task:
+        raise SystemExit(
+            f"evaluator {run_id!r} was trained for task={meta.get('task')!r}, not {task!r}."
+        )
+    return _evaluator_run(run_id, meta)
+
+
+def _no_record(run: SimpleNamespace) -> str:
+    return (
+        f"evaluator {run.run_id!r} has no {TRAIN_RECORD}, so whether it is one fold of a\n"
+        "  cross-fit cannot be established. `make eval-train` writes that record into every\n"
+        "  run directory; re-pull the run, or retrain it."
     )
 
 
 def resolve_evaluator_run(task: str, run_id: str | None = None) -> SimpleNamespace:
-    """The evaluator training run to use for a task: run_id, run_dir, both metas, label_names.
+    """The SINGLE-MODEL evaluator run to use for a task: run_id, run_dir, metas, label_names.
 
     Reads ``pragmata_train.meta.json`` directly rather than through pragmata, so the
     CPU-only consumers (evaluator_report's metrics table) need no eval module at all. It is
@@ -1342,32 +1381,82 @@ def resolve_evaluator_run(task: str, run_id: str | None = None) -> SimpleNamespa
     checked against the task it was trained for. ``predict_labels`` re-resolves it anyway, so
     this is a pre-flight rather than a substitute: it lets a run print and record which
     evaluator it settled on BEFORE loading a model.
+
+    **A fold run is never returned**, neither as "the latest" nor when named. One fold of a
+    cross-fit trained on the other K-1 folds of the annotated data, so applied to the
+    annotated population, the corpus, or a report on "the evaluator" it is a model scored
+    largely on its own training items - and after a cross-fit the latest run for a task is
+    always some fold's. Whether a run is a fold run is read from its own training record
+    (see _evaluator_run); one without a record cannot say, and is treated as unusable
+    rather than as safe. resolve_fold_run is the only way to a fold run.
     """
     if run_id is not None:
-        meta_path = TRAIN_OUTPUTS / run_id / "pragmata_train.meta.json"
-        if not meta_path.is_file():
+        run = _named_run(task, run_id)
+        if run.train_record is None:
+            raise SystemExit(_no_record(run))
+        if run.fold is not None:
             raise SystemExit(
-                f"no evaluator run {run_id!r}: {meta_path} does not exist.\n"
-                "  Trained runs live under data/eval/train_outputs/<run_id>/; on the CPU box\n"
-                "  pull them first (make transfer-pull PREFIX=checkpoints)."
+                f"evaluator {run_id!r} is fold {run.fold} of a cross-fit (its {TRAIN_RECORD}\n"
+                "  says so): it trained on the other folds' items, so it can stand for no\n"
+                "  population and no report but its own fold. Predict that with\n"
+                f"    make eval-predict TASK={task} POPULATION=fold FOLD={run.fold}"
             )
-        meta = _json(meta_path)
-        if meta.get("task") != task:
-            raise SystemExit(
-                f"evaluator {run_id!r} was trained for task={meta.get('task')!r}, not {task!r}."
-            )
-        return _evaluator_run(run_id, meta)
+        return run
 
     candidates = []
+    fold_runs: list[str] = []
+    unidentified: list[str] = []
     for meta_path in sorted(TRAIN_OUTPUTS.glob("*/pragmata_train.meta.json")):
         meta = _json(meta_path)
-        if meta.get("task") == task:
-            candidates.append((meta.get("created_at", ""), meta_path.parent.name, meta))
+        if meta.get("task") != task:
+            continue
+        run = _evaluator_run(meta_path.parent.name, meta)
+        if run.train_record is None:
+            unidentified.append(run.run_id)
+        elif run.fold is not None:
+            fold_runs.append(run.run_id)
+        else:
+            candidates.append((meta.get("created_at", ""), run.run_id, run))
+    if unidentified:
+        print(
+            f"note: not considered for {task} - no {TRAIN_RECORD}, so they cannot say "
+            f"whether they are fold runs: {', '.join(unidentified)}",
+            file=sys.stderr,
+        )
     if not candidates:
         raise SystemExit(
-            f"no trained evaluator for task={task!r} under "
+            f"no single-model evaluator for task={task!r} under "
             f"{TRAIN_OUTPUTS.relative_to(ws.ROOT)}.\n"
-            "  Train one (make eval-train TASK=<task>) or pull the checkpoints."
+            + (
+                f"  {len(fold_runs)} fold run(s) of a cross-fit are there "
+                f"({', '.join(fold_runs)}), and a fold run is never\n"
+                '  taken as "the evaluator": each may predict only its own fold - '
+                f"make eval-predict TASK={task} POPULATION=fold FOLD=<k>."
+                if fold_runs
+                else "  Train one (make eval-train TASK=<task>) or pull the checkpoints."
+            )
         )
-    _created_at, resolved, meta = max(candidates)
-    return _evaluator_run(resolved, meta)
+    _created_at, _run_id, run = max(candidates, key=lambda c: c[:2])
+    return run
+
+
+def resolve_fold_run(task: str, run_id: str) -> SimpleNamespace:
+    """A named run, required to be one fold of a cross-fit.
+
+    The counterpart of resolve_evaluator_run: that one never returns a fold run, this one
+    returns nothing else. WHICH fold it held out, under which assignment, is the caller's
+    to compare with what it is about to predict (predict_evaluators.check_fold_run); this
+    establishes only that the run's own training record says it held one out at all.
+    """
+    run = _named_run(task, run_id)
+    if run.train_record is None:
+        raise SystemExit(_no_record(run))
+    if run.fold is None:
+        raise SystemExit(
+            f"evaluator {run_id!r} is a single-model run: it trained on a split of the "
+            "whole annotated\n  pool, so every fold holds items it has seen. A fold is "
+            "predicted only by the cross-fit\n  run that held it out - leave RUN_ID out "
+            "and it is derived:\n"
+            f"    make eval-predict TASK={task} POPULATION=fold FOLD=<k>"
+        )
+    return run

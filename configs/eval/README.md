@@ -39,7 +39,7 @@ three places one is read.
 Under them `test_size` is one of those silently ignored keys - tlmtc makes no test split when
 it is given a test file - and `validation_size` is a share of the fold's training remainder
 rather than of the whole pool. See
-[training one fold](../../docs/synthetic-evaluators.md#training-one-fold).
+[training and predicting one fold](../../docs/synthetic-evaluators.md#training-and-predicting-one-fold).
 
 That silence is why `make eval-train` echoes the whole merged config to stderr at run start and
 records it in `train_provenance.workspace.json` inside the run directory: a setting that did

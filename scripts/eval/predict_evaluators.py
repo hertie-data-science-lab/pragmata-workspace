@@ -7,16 +7,24 @@ population it describes. Inference needs the same environment training does, so 
 on the GPU box; the staging subcommand is CPU-only. See
 [Synthetic evaluators](../../docs/synthetic-evaluators.md).
 
-Two populations answer the published questions, and a third is internal:
+Three populations answer the published questions, and a fourth is internal:
 
 - `annotated` - the same rows the human-label metrics were scored on, pooled from the frozen
   canonical export with the labels stripped. Predicting these is what makes evaluator output
   comparable against a human baseline at all.
 - `corpus` - the curated corpus, most of which nobody annotated. Predicting these gives
   corpus-scale prevalence estimates, with no baseline to check them against.
+- `fold` - one cross-fitting fold of the annotated population, in one repetition of the
+  folds: the items whose queries the run that held fold k of that repetition out never
+  trained on. Predicting each fold with its own run, and only with it, is what gives
+  every annotated item an out-of-fold prediction.
 - `testsplit` - a run's own held-out split, staged by `evaluator_report.py calibration` rather
   than by `predict-inputs`, and re-predicted only for the per-item probabilities the
   reliability curves need. A manual re-run must name the run the split was staged from.
+
+A fold run predicts `fold` and nothing else; a single-model run predicts the other three
+and never that one. ec.resolve_evaluator_run and ec.resolve_fold_run hold that line, from
+each run's own training record.
 
 Prediction has no YAML configs, deliberately: population and evaluator run id are CLI
 arguments, because until the final run there are no published numbers for a pin to stand
@@ -25,6 +33,9 @@ behind. See configs/eval/README.md.
 Usage:
   scripts/eval/predict_evaluators.py predict-inputs --population annotated
   scripts/eval/predict_evaluators.py predict retrieval --population annotated --evaluator-run-id ID
+  scripts/eval/predict_evaluators.py predict-inputs --population fold --fold 0
+  scripts/eval/predict_evaluators.py predict retrieval --population fold --fold 0
+  scripts/eval/predict_evaluators.py predict retrieval --population fold --fold 0 --rep 1
 """
 
 from __future__ import annotations
@@ -43,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import eval_common as ec
+import train_evaluators as te
 import workspace as ws
 
 # Staged unlabelled CSVs handed to predict_labels, one directory per population. Under
@@ -52,10 +64,10 @@ import workspace as ws
 # populations are pooled under different rules and must not collide.
 PREDICT_INPUTS = ws.DATA_DIR / "eval-inputs" / "predict"
 
-# Populations `predict-inputs` builds. `testsplit` is a third one that `predict` accepts but
+# Populations `predict-inputs` builds. `testsplit` is a fourth one that `predict` accepts but
 # this subcommand does not build: evaluator_report.py stages it per run from that run's own
 # held-out split, which is a property of a training run rather than of the corpus.
-STAGED_POPULATIONS = ("annotated", "corpus")
+STAGED_POPULATIONS = ("annotated", "corpus", "fold")
 PREDICT_POPULATIONS = (*STAGED_POPULATIONS, "testsplit")
 
 # See train_evaluators.py's own note: set here rather than left to the Makefile so a direct
@@ -162,7 +174,20 @@ def _check_text_columns(frame: pd.DataFrame, task: str, source: str) -> None:
 # --- predict-inputs: the annotated population ------------------------------------------
 
 
-def stage_annotated(exports: Path) -> int:
+def _population_dir(population: str, fold: int | None, rep: int = 0) -> Path:
+    """Where a population is staged. `fold` is K populations per repetition of the folds,
+    so each gets its own leaf, named for both."""
+    return PREDICT_INPUTS / (
+        f"rep{rep}-fold{fold}" if population == "fold" else population
+    )
+
+
+def stage_annotated(
+    exports: Path,
+    fold: int | None = None,
+    folds_path: Path | None = None,
+    rep: int = 0,
+) -> int:
     """Stage the frozen export as unlabelled per-task CSVs, identity kept, labels dropped.
 
     Pooled exactly as train_evaluators.combine pools it - programmes derived from the tree via
@@ -182,7 +207,25 @@ def stage_annotated(exports: Path) -> int:
       the model two or three times over identical input, and `eval score --prediction-id`
       would then have to collapse them again. ec.ITEM_KEYS is the same grain pragmata
       consolidates to, so the population is unchanged - only the redundancy is.
+
+    With ``fold`` this stages the `fold` population instead: the same rows, cut down to the
+    records repetition ``rep`` of the fold assignment (build_folds.py) puts in that fold -
+    the items a `<task>-rep<r>-fold<k>` run held out - under `rep<r>-fold<k>/`. Everything
+    else is identical on purpose: the K fold populations of one repetition partition the
+    annotated one, so their predictions can be laid side by side with it.
     """
+    population = "annotated" if fold is None else "fold"
+    stamp = ec.export_stamp(exports)
+    assignment: dict = {}
+    if fold is not None:
+        folds, assignment = ec.record_folds(
+            folds_path, exports, ec.pool_submitted(exports), stamp, rep
+        )
+        if fold not in range(assignment["k"]):
+            raise SystemExit(
+                f"--fold {fold} is outside this assignment's 0..{assignment['k'] - 1}."
+            )
+        assignment = {"fold": fold, **assignment}
     programmes = ec.programmes(exports)
     print(f"pooling {len(programmes)} programme(s) from {exports}", file=sys.stderr)
 
@@ -211,6 +254,8 @@ def stage_annotated(exports: Path) -> int:
             )
 
         pooled = pd.concat(frames, ignore_index=True)
+        if fold is not None:
+            pooled = pooled[pooled["record_uuid"].map(folds["fold"]) == fold]
         # An explicit column list rather than a drop list: a label column added upstream would
         # then reach the predict contract and be rejected there, which reads as a pragmata bug
         # rather than as an export schema change.
@@ -226,7 +271,7 @@ def stage_annotated(exports: Path) -> int:
         unlabeled = pooled[keep].drop_duplicates(
             subset=list(ec.ITEM_KEYS[task]), keep="first"
         )
-        _check_text_columns(unlabeled, task, f"{task} (annotated)")
+        _check_text_columns(unlabeled, task, f"{task} ({population})")
         print(
             f"  {task}: {len(pooled)} response rows -> {len(unlabeled)} items "
             f"from {len(contributing)} programme(s)",
@@ -238,19 +283,19 @@ def stage_annotated(exports: Path) -> int:
     # modes above are mid-loop, and the freshness guard checks each CSV independently, so a
     # half-rewritten population directory would pass it task by task.
     for task, (unlabeled, contributing) in staged.items():
-        target = PREDICT_INPUTS / "annotated" / f"{task}.csv"
+        target = _population_dir(population, fold, rep) / f"{task}.csv"
         write_staged(
             target,
             unlabeled,
             {
                 "inputs": [exports / p / f"{task}.csv" for p in programmes],
                 "task": task,
-                "population": "annotated",
+                "population": population,
+                **assignment,
                 "programmes": programmes,
                 "contributing_programmes": contributing,
                 "excluded_programmes": sorted(ec.EXCLUDED_PROGRAMMES),
-                # The pinned date for the pinned freeze only: ec.export_stamp.
-                **ec.export_stamp(exports),
+                **stamp,
                 "row_filter": "submitted",
                 "grain": f"item ({', '.join(ec.ITEM_KEYS[task])})",
                 "labels_dropped": list(ec.LABELS[task]),
@@ -500,7 +545,11 @@ def stage_corpus(corpus_dir: Path) -> int:
 
 
 def staged_csv(
-    task: str, population: str, allow_noncanonical: bool = False
+    task: str,
+    population: str,
+    fold: int | None = None,
+    allow_noncanonical: bool = False,
+    rep: int = 0,
 ) -> tuple[Path, dict]:
     """The staged CSV for a (task, population) and its sidecar, checked against the pin.
 
@@ -512,24 +561,35 @@ def staged_csv(
     The population is checked against the sidecar because prediction stages one directory per
     population, and the directory name alone is not evidence of what is in it.
 
-    The freeze check applies to the annotated population only, because it is the only one
-    pooled from the export. The corpus population's own provenance is the per-source sha256s
-    and the curation-pin comparison in its sidecar, which staging records and this echoes.
-    `testsplit` is staged per run rather than by a make target, so its hint says so.
+    The freeze check applies to the annotated population and its folds, because they are
+    the ones pooled from the export. The corpus population's own provenance is the per-source
+    sha256s and the curation-pin comparison in its sidecar, which staging records and this
+    echoes. `testsplit` is staged per run rather than by a make target, so its hint says so.
+
+    A `fold` population is additionally checked against the assignment that cut it, and
+    for the repetition and fold it claims - see ec.require_current_folds.
     """
-    path = PREDICT_INPUTS / population / f"{task}.csv"
-    rebuild = (
-        f"  Run `make eval-predict-inputs POPULATION={population}`."
-        if population in STAGED_POPULATIONS
-        else "  It is staged per run by scripts/eval/evaluator_report.py calibration."
-    )
-    return path, ec.require_fresh_staged_csv(
+    path = _population_dir(population, fold, rep) / f"{task}.csv"
+    if population == "fold":
+        rebuild = (
+            f"  Run `make eval-predict-inputs POPULATION=fold FOLD={fold} REP={rep}`."
+        )
+    elif population in STAGED_POPULATIONS:
+        rebuild = f"  Run `make eval-predict-inputs POPULATION={population}`."
+    else:
+        rebuild = (
+            "  It is staged per run by scripts/eval/evaluator_report.py calibration."
+        )
+    sidecar = ec.require_fresh_staged_csv(
         path,
         rebuild=rebuild,
         population=population,
-        check_freeze=population == "annotated",
+        check_freeze=population in ("annotated", "fold"),
         allow_noncanonical=allow_noncanonical,
     )
+    if population == "fold":
+        ec.require_current_folds(sidecar, path, rep, fold, rebuild)
+    return path, sidecar
 
 
 def check_testsplit_run(sidecar: dict, csv_path: Path, evaluator_run_id: str) -> None:
@@ -549,6 +609,65 @@ def check_testsplit_run(sidecar: dict, csv_path: Path, evaluator_run_id: str) ->
             f"  the run that held it out - predicting it with another run would produce a\n"
             f"  directory that reads as that run's calibration data and is not.\n"
             "  It is staged per run by scripts/eval/evaluator_report.py calibration."
+        )
+
+
+def check_fold_run(sidecar: dict, csv_path: Path, run) -> None:
+    """Refuse to predict a held-out fold with any run but the one that held it out.
+
+    This is the guard the whole cross-fit rests on. A fold's items are out-of-sample for
+    exactly one kind of run - one trained on the other folds of the SAME repetition of
+    the SAME assignment - and
+    in-sample for every other, the single-split evaluators included. Nothing about the
+    output would show the difference: the directory would be named for the fold and hold
+    predictions the model had memorised. So the run's own training record has to say that
+    it held this fold out, in this repetition, under this assignment, before it is
+    applied.
+
+    The run also has to BE the run its directory is named for. Its id is recomputed from
+    the repetition, fold, seed and configuration in its record
+    (ec.recorded_fold_run_id), so a run
+    moved aside under another name, or one trained at a rejected configuration and renamed
+    to pass for the pinned one, is refused: the name is how prediction finds a run,
+    and it is worth only what ties it to the contents.
+    """
+    record = run.train_record
+    record_path = run.run_dir / ec.TRAIN_RECORD
+    recorded_id = ec.recorded_fold_run_id(record)
+    if recorded_id != run.run_id:
+        raise SystemExit(
+            f"run directory {run.run_id!r} does not hold the run it is named for: the "
+            f"repetition, fold, seed and\n  configuration in "
+            f"{record_path.relative_to(ws.ROOT)} name it {recorded_id!r}.\n  It was "
+            "renamed or copied, or trained before run ids carried repetition, seed and "
+            "configuration.\n  Nothing finds a fold run but by its id, so a directory "
+            "under another's name is refused."
+        )
+    # The assignment's hash covers its K, its seed and every repetition, so repetition,
+    # fold and hash are the whole comparison: fold 1 of another repetition, or of another
+    # assignment, is another set of items.
+    held_out = (record.get("rep"), record.get("fold"), record.get("folds_sha256"))
+    staged = (sidecar.get("rep"), sidecar.get("fold"), sidecar.get("folds_sha256"))
+    if held_out != staged:
+        raise SystemExit(
+            f"{csv_path.relative_to(ws.ROOT)} is fold {staged[1]} of repetition "
+            f"{staged[0]} of assignment {staged[2]},\n  but run {run.run_id!r} records "
+            f"holding out fold {held_out[1]!r} of repetition {held_out[0]!r} of "
+            f"assignment {held_out[2]!r}\n  "
+            f"({record_path.relative_to(ws.ROOT)}). Only the run trained without a fold "
+            "may predict it -\n  any other has seen these items."
+        )
+    # The same folds over a re-export are not the same training data: one changed label
+    # can leave the assignment's bytes exactly as they were, and the model was fitted to
+    # the label as it stood.
+    trained_on, staged_from = record.get("export_sha256"), sidecar.get("export_sha256")
+    if trained_on != staged_from:
+        raise SystemExit(
+            f"{csv_path.relative_to(ws.ROOT)} belongs to the export hashing to "
+            f"{staged_from},\n  but run {run.run_id!r} was trained on the export hashing "
+            f"to {trained_on}\n  ({record_path.relative_to(ws.ROOT)}). The fold "
+            "assignment is the same and the labels the run\n  learned from are not: "
+            "retrain the fold on the current export."
         )
 
 
@@ -575,6 +694,9 @@ def predict(
     task: str,
     population: str,
     *,
+    fold: int | None = None,
+    rep: int = 0,
+    seed: int | None = None,
     evaluator_run_id: str | None = None,
     use_cpu: bool = False,
     batch_size: int | None = None,
@@ -606,12 +728,27 @@ def predict(
     `prediction_outputs/<run_id>/` can only be an interrupted run, since a completed one
     always moves.
     """
-    csv_path, sidecar = staged_csv(task, population, allow_noncanonical)
-    run = ec.resolve_evaluator_run(task, evaluator_run_id)
+    csv_path, sidecar = staged_csv(task, population, fold, allow_noncanonical, rep)
     # Printed whether resolved or given. An implicit "latest" is fine for a scratch run and
     # wrong for a published one, and the difference has to be visible in the run log rather
     # than inferred from the absence of a flag.
     origin = "given" if evaluator_run_id else "resolved as the latest for this task"
+    if population == "fold":
+        if evaluator_run_id is None:
+            # The run at the committed configuration, of this repetition and at its
+            # seed (or the one asked for) - derived, never looked for, so a run of
+            # another repetition or configuration cannot be picked up.
+            if seed is None:
+                seed = int(sidecar["rep_seed"])
+            evaluator_run_id = te.fold_run(task, rep, fold, seed).run_id
+            origin = (
+                "derived from the task, repetition, fold, seed and committed "
+                "configuration"
+            )
+        run = ec.resolve_fold_run(task, evaluator_run_id)
+    else:
+        # Never a fold run, named or latest: see ec.resolve_evaluator_run.
+        run = ec.resolve_evaluator_run(task, evaluator_run_id)
     print(f"evaluator run: {run.run_id} ({origin})", file=sys.stderr)
 
     # Before the GPU check, because the sidecar decides it on its own - and before the
@@ -619,6 +756,8 @@ def predict(
     # named after the predicting run and would hold another run's split.
     if population == "testsplit":
         check_testsplit_run(sidecar, csv_path, run.run_id)
+    if population == "fold":
+        check_fold_run(sidecar, csv_path, run)
 
     final_dir = ec.PREDICTION_OUTPUTS / f"{run.run_id}-{population}"
     if final_dir.exists() and not overwrite:
@@ -713,6 +852,12 @@ def predict(
                 "canonical_freeze",
                 "exports",
                 "export_sha256",
+                "rep",
+                "rep_seed",
+                "fold",
+                "k",
+                "folds_csv",
+                "folds_sha256",
                 # The staged split's own run, not this prediction's - the guard above has
                 # just established they are the same one, and recording it is what lets a
                 # testsplit directory say whose split it holds without the sidecar beside it.
@@ -725,6 +870,26 @@ def predict(
             )
             if sidecar.get(key) is not None
         },
+        # For the fold population: what the predicting run held out and what it
+        # was, copied from its training record once check_fold_run has accepted it. This
+        # is what lets K of these directories be checked against each other on a
+        # machine that holds the predictions and not the checkpoints.
+        evaluator_fold=(
+            {
+                key: run.train_record.get(key)
+                for key in (
+                    "rep",
+                    "fold",
+                    "k",
+                    "folds_sha256",
+                    "export_sha256",
+                    "seed",
+                    "config_sha256",
+                )
+            }
+            if population == "fold"
+            else None
+        ),
         predict_kwargs=predict_kwargs,
         # Recorded because it is what decides whether this output can be scored at all:
         # grounding is trained on fewer labels than it has (ec.TRAINED_LABELS), and pragmata's
@@ -761,6 +926,24 @@ def main() -> int:
         help="Annotation export tree to pool (default: the frozen canonical export).",
     )
     inputs_parser.add_argument(
+        "--fold",
+        type=int,
+        default=None,
+        help="Which fold to stage; required with --population fold, refused otherwise.",
+    )
+    inputs_parser.add_argument(
+        "--rep",
+        type=int,
+        default=None,
+        help="With --population fold: which repetition of the folds (default: 0).",
+    )
+    inputs_parser.add_argument(
+        "--folds",
+        type=Path,
+        default=ec.FOLDS_CSV,
+        help="Fold assignment to cut by (default: the committed configs/eval/folds/).",
+    )
+    inputs_parser.add_argument(
         "--corpus-dir",
         type=Path,
         default=None,
@@ -779,19 +962,44 @@ def main() -> int:
         choices=list(PREDICT_POPULATIONS),
         required=True,
         help=(
-            "annotated|corpus are staged by predict-inputs. testsplit is internal: "
+            "annotated|corpus|fold are staged by predict-inputs; fold needs --fold. "
+            "testsplit is internal: "
             "evaluator_report.py calibration stages a run's own held-out split and predicts "
             "it in one pass, so a manual re-run must pass the --evaluator-run-id that split "
             "was staged from."
         ),
     )
     predict_parser.add_argument(
+        "--fold",
+        type=int,
+        default=None,
+        help="Which fold to predict; required with --population fold, refused otherwise.",
+    )
+    predict_parser.add_argument(
+        "--rep",
+        type=int,
+        default=None,
+        help="With --population fold: which repetition of the folds (default: 0).",
+    )
+    predict_parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help=(
+            "With --population fold: which seed's run to apply. Default: the seed of "
+            "the fold's repetition, which is what its run trains at."
+        ),
+    )
+    predict_parser.add_argument(
         "--evaluator-run-id",
         default=None,
         help=(
-            "Evaluator training run to apply. Default: the latest for this task, printed and "
-            "recorded. Pass it explicitly for anything published - 'latest' is a property of "
-            "the box, not of the numbers."
+            "Evaluator training run to apply. Default: the latest single-model run for this "
+            "task, printed and recorded. Pass it explicitly for anything published - "
+            "'latest' is a property of the box, not of the numbers. A fold run is refused. "
+            "With --population fold the default is the run that held --fold of --rep "
+            "out at the repetition's seed and the committed configuration, and any run "
+            "given must have held that fold out."
         ),
     )
     predict_parser.add_argument(
@@ -820,15 +1028,27 @@ def main() -> int:
     )
 
     args = parser.parse_args()
+    if (args.population == "fold") != (args.fold is not None):
+        parser.error("--fold goes with --population fold, and only with it")
+    if getattr(args, "seed", None) is not None and args.fold is None:
+        parser.error("--seed selects a fold run: it goes with --population fold")
+    if args.rep is not None and args.fold is None:
+        parser.error("--rep names a repetition of the folds: it goes with --fold")
+    rep = args.rep or 0
 
     if args.command == "predict-inputs":
-        if args.population == "annotated":
-            return stage_annotated(ec.resolve_exports(args.exports))
-        return stage_corpus(ec.resolve_corpus_dir(args.corpus_dir))
+        if args.population == "corpus":
+            return stage_corpus(ec.resolve_corpus_dir(args.corpus_dir))
+        return stage_annotated(
+            ec.resolve_exports(args.exports), args.fold, args.folds, rep
+        )
 
     predict(
         args.task,
         args.population,
+        fold=args.fold,
+        rep=rep,
+        seed=args.seed,
         evaluator_run_id=args.evaluator_run_id,
         use_cpu=args.use_cpu,
         batch_size=args.batch_size,

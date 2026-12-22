@@ -11,7 +11,7 @@ no GPU. Every row is generated here, so nothing in this file is annotation data.
 
 The staging and run checks write under a scratch directory inside data/ (gitignored, removed
 afterwards) and point the scripts' path constants at it, so nothing real is read or
-overwritten. Training runs for real up to the tlmtc call - pragmata's settings,
+overwritten. Training and prediction run for real up to the tlmtc call - pragmata's settings,
 its frame validation and its transforms included - where a stand-in takes over and asserts
 what tlmtc would have been handed. What a GPU run still has to show is listed in
 docs/synthetic-evaluators.md.
@@ -47,6 +47,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "lib"))
 import audit_query_answers as aq
 import build_folds as bf
 import eval_common as ec
+import predict_evaluators as pe
 import train_evaluators as te
 import workspace as ws
 
@@ -1108,9 +1109,11 @@ def check_fold_staging(exports: Path, folds_path: Path) -> None:
     folds = ec.load_folds(folds_path)[0].set_index("record_uuid")
     labels = {task: bf.item_labels(pool[task], task) for task in ec.TASKS}
     held_out_items = {task: [] for task in ec.TASKS}
+    predicted = {task: [] for task in ec.TASKS}
 
     for fold in range(K):
         assert te.combine_fold(exports, fold, folds_path) == 0
+        assert pe.stage_annotated(exports, fold, folds_path) == 0
         for task in ec.TASKS:
             in_fold = pool[task]["record_uuid"].map(folds["fold"]) == fold
             training_path, training_sidecar = te._training_csv(task, fold)
@@ -1163,11 +1166,25 @@ def check_fold_staging(exports: Path, folds_path: Path) -> None:
                 assert sidecar["export_sha256"] == ec.export_sha256(exports)
             held_out_items[task].append(ids)
 
-    # Over all folds: every item held out exactly once.
+            # The fold population is the same items with the labels gone.
+            staged_path, staged_sidecar = pe.staged_csv(task, "fold", fold)
+            staged = pd.read_csv(staged_path)
+            assert staged_sidecar["population"] == "fold"
+            assert _item_ids(staged, task) == _item_ids(pool[task][in_fold], task)
+            assert not set(staged.columns) & set(ec.LABELS[task])
+            predicted[task].append(staged)
+
+    # Over all folds: every item held out exactly once, and the fold populations together
+    # are the annotated population.
+    assert pe.stage_annotated(exports) == 0
     for task in ec.TASKS:
         sizes = sum(len(ids) for ids in held_out_items[task])
         union = set().union(*held_out_items[task])
         assert sizes == len(union) == len(labels[task]), task
+        annotated = pd.read_csv(pe.staged_csv(task, "annotated")[0])
+        together = pd.concat(predicted[task])
+        assert len(together) == len(annotated)
+        assert _item_ids(together, task) == _item_ids(annotated, task)
 
     # Another repetition is staged beside the primary one, never over it: its own
     # directory, its own partition, its own seed, and the same fold number holds out
@@ -1196,6 +1213,22 @@ def check_fold_staging(exports: Path, folds_path: Path) -> None:
         for sidecar in (training_sidecar, heldout_sidecar):
             assert (sidecar["rep"], sidecar["fold"]) == (1, 0)
             assert sidecar["rep_seed"] == SEED + 1
+    # ...and so is its fold population: the same items as that repetition's held-out
+    # file, beside the primary repetition's and not over it.
+    primary = {
+        task: ws.sha256_file(pe.staged_csv(task, "fold", 0)[0]) for task in ec.TASKS
+    }
+    assert pe.stage_annotated(exports, 0, folds_path, rep=1) == 0
+    for task in ec.TASKS:
+        in_fold = pool[task]["record_uuid"].map(of_rep["fold"]) == 0
+        staged_path, staged_sidecar = pe.staged_csv(task, "fold", 0, rep=1)
+        assert staged_path.parent.name == "rep1-fold0"
+        assert (staged_sidecar["rep"], staged_sidecar["fold"]) == (1, 0)
+        assert staged_sidecar["rep_seed"] == SEED + 1
+        assert _item_ids(pd.read_csv(staged_path), task) == _item_ids(
+            pool[task][in_fold], task
+        )
+        assert ws.sha256_file(pe.staged_csv(task, "fold", 0)[0]) == primary[task]
     _refuses(
         lambda: te.combine_fold(exports, 0, folds_path, rep=R),
         f"there is no repetition {R}",
@@ -1203,7 +1236,7 @@ def check_fold_staging(exports: Path, folds_path: Path) -> None:
 
 
 def _stand_in_tlmtc(calls: dict) -> types.ModuleType:
-    """A `tlmtc` that trains nothing, and checks what it was handed.
+    """A `tlmtc` that trains and predicts nothing, and checks what it was handed.
 
     The assertions restate tlmtc 0.4.2's own input contract for a run with a separate test
     file (data_pipeline.split_data, data_contracts.MULTILABEL_SCHEMA): the same ordered
@@ -1264,8 +1297,20 @@ def _stand_in_tlmtc(calls: dict) -> types.ModuleType:
             paths=types.SimpleNamespace(run_id=run_id, run_dir=run_dir)
         )
 
+    def predict_tlmtc(unlabeled_data, *, work_dir, run_id, **kwargs):
+        assert not label_columns(unlabeled_data)
+        out = Path(work_dir) / "prediction_outputs" / run_id
+        out.mkdir(parents=True)
+        for name in ("probabilities.csv", "predictions.csv"):
+            unlabeled_data.to_csv(out / name, index=False)
+        calls["predict"] = {"unlabeled_data": unlabeled_data, "run_id": run_id}
+        return types.SimpleNamespace(
+            paths=types.SimpleNamespace(run_id=run_id, prediction_run_dir=out)
+        )
+
     module = types.ModuleType("tlmtc")
     module.train_tlmtc = train_tlmtc
+    module.predict_tlmtc = predict_tlmtc
     return module
 
 
@@ -1324,6 +1369,25 @@ def check_fold_runs(exports: Path, folds_path: Path) -> None:
         # A fold is never retrained in place: tlmtc would reuse the old split parquets.
         _refuses(lambda task=task: te.train(task, fold=1), "already exists")
 
+        # Its own fold, predicted by default with the run that held it out.
+        final = pe.predict(task, "fold", fold=1, use_cpu=True)
+        assert final.name == f"{run_id}-fold" and calls["predict"]["run_id"] == run_id
+        assert len(calls["predict"]["unlabeled_data"]) == len(heldout)
+        record = json.loads((final / "predict_provenance.workspace.json").read_text())
+        assert record["population"] == "fold" and record["evaluator_run_id"] == run_id
+        assert record["input_provenance"]["fold"] == 1
+        assert record["input_provenance"]["folds_sha256"] == ws.sha256_file(folds_path)
+        assert record["input_provenance"]["rep"] == 0
+        assert record["evaluator_fold"] == {
+            "rep": 0,
+            "fold": 1,
+            "k": K,
+            "folds_sha256": ws.sha256_file(folds_path),
+            "export_sha256": ec.export_sha256(exports),
+            "seed": 42,
+            "config_sha256": identity.config_sha256,
+        }
+
     # A run of another repetition trains at THAT repetition's seed, on that repetition's
     # fold, under an id that names both: the repetition's seed reaches every place one is
     # read without being asked for.
@@ -1353,6 +1417,15 @@ def check_fold_runs(exports: Path, folds_path: Path) -> None:
     # The repetition is in the id in its own right: the same fold number at the same
     # seed is still another run.
     assert te.fold_run("generation", 1, 1, SEED).run_id != first.run_id
+    # Prediction finds that run from the repetition alone - its seed is the staged
+    # file's, not the pinned one - and the output is filed under the run's own id.
+    final = pe.predict("generation", "fold", fold=0, rep=1, use_cpu=True)
+    assert final.name == f"{of_rep.run_id}-fold"
+    assert calls["predict"]["run_id"] == of_rep.run_id
+    record = json.loads((final / "predict_provenance.workspace.json").read_text())
+    assert record["input_provenance"]["rep"] == 1
+    assert (record["evaluator_fold"]["rep"], record["evaluator_fold"]["fold"]) == (1, 0)
+    assert record["evaluator_fold"]["seed"] == SEED + 1
 
     # A seed asked for is a second run beside the first: same configuration hash, its
     # own id, and the seed in every place one is read.
@@ -1363,6 +1436,8 @@ def check_fold_runs(exports: Path, folds_path: Path) -> None:
     assert calls["train"]["run_id"] == second.run_id
     assert calls["train"]["kwargs"]["random_seed"] == 7
     assert calls["train"]["kwargs"]["trainer_args"] == {"seed": 7, "data_seed": 7}
+    final = pe.predict("generation", "fold", fold=1, seed=7, use_cpu=True)
+    assert final.name == f"{second.run_id}-fold"
     for single_split in (
         lambda: te.train("generation", seed=7),
         lambda: te.train("generation", rep=1),
@@ -1372,6 +1447,13 @@ def check_fold_runs(exports: Path, folds_path: Path) -> None:
     changed = te._task_config("generation")
     changed["train_kwargs"]["train_epochs"] += 1
     assert te.fold_run("generation", 0, 1, SEED, config=changed).run_id != first.run_id
+
+    # Any other fold is in-sample for that run, and there is no falling back to "latest".
+    _refuses(
+        lambda: pe.predict("generation", "fold", fold=2, evaluator_run_id=first.run_id),
+        "has seen these items",
+    )
+    _refuses(lambda: pe.predict("generation", "fold", fold=2), "generation-rep0-fold2")
 
 
 def check_fold_guards(exports: Path, folds_path: Path, pooled, base: Path) -> None:
@@ -1386,6 +1468,7 @@ def check_fold_guards(exports: Path, folds_path: Path, pooled, base: Path) -> No
     _refuses(
         lambda: te.combine_fold(exports, 0, other), "1 annotated record(s) have no"
     )
+    _refuses(lambda: pe.stage_annotated(exports, 0, other), "does not cover the export")
     _refuses(lambda: te.combine_fold(exports, K, folds_path), "outside this assignment")
 
     # A fold whose held-out part lacks a class is refused whole, before anything is written.
@@ -1420,6 +1503,7 @@ def check_fold_guards(exports: Path, folds_path: Path, pooled, base: Path) -> No
     te._training_csv("retrieval", 0)
     _write_assignment(folds_path.parent, exports, seed=SEED + 1)
     _refuses(lambda: te._training_csv("retrieval", 0), "folds moved after staging")
+    _refuses(lambda: pe.staged_csv("retrieval", "fold", 0), "folds moved after staging")
 
 
 @contextlib.contextmanager
@@ -1438,7 +1522,9 @@ def scratch_workspace(pooled, corpus):
         ec.FROZEN_EXPORTS,
         ws.DATA_DIR,
         te.TRAINING_INPUTS,
+        pe.PREDICT_INPUTS,
         ec.TRAIN_OUTPUTS,
+        ec.PREDICTION_OUTPUTS,
     )
     try:
         write_export_tree(pooled, exports)
@@ -1446,14 +1532,18 @@ def scratch_workspace(pooled, corpus):
         ws.DATA_DIR = base
         folds_path = _write_assignment(base / "folds", exports, corpus)
         te.TRAINING_INPUTS = base / "eval-inputs" / "training"
+        pe.PREDICT_INPUTS = base / "eval-inputs" / "predict"
         ec.TRAIN_OUTPUTS = base / "eval" / "train_outputs"
+        ec.PREDICTION_OUTPUTS = base / "eval" / "prediction_outputs"
         yield base, exports, folds_path
     finally:
         (
             ec.FROZEN_EXPORTS,
             ws.DATA_DIR,
             te.TRAINING_INPUTS,
+            pe.PREDICT_INPUTS,
             ec.TRAIN_OUTPUTS,
+            ec.PREDICTION_OUTPUTS,
         ) = saved
         shutil.rmtree(base, ignore_errors=True)
 
