@@ -1,0 +1,24 @@
+# LLM judge: the mid-size open-weights model, self-hosted with vLLM at full precision.
+#
+# Everything not set here comes from _reference.yaml; a per-judge file carries only what
+# names the model and its endpoint. A pin - see _reference.yaml.
+
+# PLACEHOLDER - TO BE CONFIRMED on the model card before anything is downloaded. Must be the
+# id the vLLM server was started with. The script refuses to call an endpoint while this
+# still starts with PLACEHOLDER.
+model: PLACEHOLDER-open-weights-mid-model-id
+# How the weights are served - recorded in each run's provenance, not sent anywhere. The
+# model id an endpoint returns does not say what precision it runs at.
+serving: "PLACEHOLDER - e.g. vLLM <version>, unquantised"
+
+# NAMES of the environment variables holding the endpoint, never the values (set them in
+# .env). The base URL includes the version path, e.g. http://localhost:8000/v1. The key may
+# be left unset for a vLLM server started without --api-key.
+base_url_env: JUDGE_OPEN_MID_BASE_URL
+api_key_env: JUDGE_OPEN_MID_API_KEY
+
+concurrency: 8
+
+# Turning a model's native thinking off for the reference run is a chat-template argument
+# whose name depends on the model - confirm it on the model card, then set it here, e.g.
+#   extra_body: {chat_template_kwargs: {enable_thinking: false}}
