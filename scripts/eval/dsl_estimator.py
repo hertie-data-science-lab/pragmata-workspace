@@ -69,10 +69,12 @@ Standard errors and intervals therefore count the luck of which units are in the
 well as the luck of which were labelled. Read as statements about the table's own units,
 they are conservative: too wide, and more so the larger the labelled share.
 
-WHICH UNITS. A stratum with no labelled unit cannot be corrected. Its units are therefore
-left out of all three estimates, so that the three always describe the same units - the
-corrected population; `n_uncorrected` counts the units left out. A row none of whose units
-are in the corrected population carries the automated-only estimate alone.
+WHICH UNITS. A stratum with no labelled unit cannot be corrected, and one with a handful
+cannot be corrected with an interval that means anything. Strata with fewer than
+`min_labelled` labelled units are therefore left out of all three estimates, and of the
+fitting of g, so that the three always describe the same units - the corrected population;
+`n_uncorrected` counts the units left out. A row none of whose units are in the corrected
+population carries the automated-only estimate alone.
 
 The units table, one row per unit:
 
@@ -125,6 +127,9 @@ STATUS_PARTLY_UNCORRECTED = "partly_uncorrected"
 # The row has no labelled unit to correct with: the automated-only estimate stands alone,
 # and there is no human-only or DSL estimate.
 STATUS_UNCORRECTED = "uncorrected_no_labels"
+# The row has labelled units, but all of it sits in strata with fewer than `min_labelled`:
+# again the automated-only estimate alone. Withholding the other two is the point.
+STATUS_BELOW_MIN = "below_min_labelled"
 # A ratio whose corrected denominator is not positive.
 STATUS_NO_DENOMINATOR = "undefined_no_denominator"
 
@@ -247,6 +252,7 @@ def estimate(
     estimands: list[Estimand],
     *,
     subgroups: tuple[str, ...] = (),
+    min_labelled: int = 1,
     pi_cell: str | None = None,
     ci_level: float = 0.95,
 ) -> list[dict]:
@@ -254,7 +260,8 @@ def estimate(
 
     One row per estimand x (subgroup, level), the whole population first as
     (`all`, `all`). A row is computed on the units of its subgroup that sit in a stratum
-    with a labelled unit; `n_population` counts them and `n_uncorrected` the rest. Where there are none, the row
+    with at least `min_labelled` labelled units (and at least one, whatever is asked);
+    `n_population` counts them and `n_uncorrected` the rest. Where there are none, the row
     is the automated-only estimate over all the subgroup's units.
 
     pi is the labelled share of the unit's stratum - or, with `pi_cell` naming a column, of
@@ -288,7 +295,7 @@ def estimate(
         raise ValueError("every unit needs a fold, labelled or not")
     codes, _ = pd.factorize(frame["stratum"], sort=True)
     labelled_per_stratum = np.bincount(codes, weights=r)
-    corrected = labelled_per_stratum[codes] > 0
+    corrected = labelled_per_stratum[codes] >= max(min_labelled, 1)
 
     cells = codes
     if pi_cell is not None:
@@ -388,7 +395,7 @@ def estimate(
                 ("dsl", "dsl"),
             ):
                 value = se = float("nan")
-                if name == "automated" or n_labelled:
+                if name == "automated" or (n_labelled and in_population.any()):
                     value, se = _ratio_of_sums(
                         numerator[name][basis], denominator[name][basis]
                     )
@@ -407,6 +414,8 @@ def estimate(
 
             if n_labelled == 0:
                 row["status"] = STATUS_UNCORRECTED
+            elif not in_population.any():
+                row["status"] = STATUS_BELOW_MIN
             elif math.isnan(row["dsl"]):
                 row["status"] = STATUS_NO_DENOMINATOR
             elif n_uncorrected:

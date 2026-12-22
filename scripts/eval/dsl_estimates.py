@@ -28,6 +28,11 @@ the frozen export (the human side) and a `corpus` prediction directory (the auto
 side), joined on `record_uuid`. Per-record metric values come from pragmata's own functions
 at the eval pin, for both sides.
 
+Only programmes with at least `--min-labelled` labelled records for the task are corrected.
+Every row is computed on those programmes alone - human-only, automated-only and corrected
+alike - and counts what that left out (`n_uncorrected`); a programme below the cutoff keeps
+its row, with the automated-only estimate and nothing else.
+
 What is estimated is the metric in the population the corpus was drawn from - records like
 these - not over the corpus as a fixed list, for which the intervals are conservative.
 
@@ -49,6 +54,7 @@ Usage:
   scripts/eval/dsl_estimates.py                                # every corpus prediction
   scripts/eval/dsl_estimates.py --prediction-id <dir> [...]    # pin them explicitly
   scripts/eval/dsl_estimates.py --exclude <ids.txt>            # e.g. few-shot examples
+  scripts/eval/dsl_estimates.py --min-labelled 1               # correct every programme
   scripts/eval/dsl_estimates.py --folds <folds.csv>            # record_uuid, fold
 """
 
@@ -87,6 +93,13 @@ STATUS_LABELS_INCOMPLETE = "evaluator_labels_incomplete"
 # grouping.conditional_fabrication_units by hand - so the name is carried here.
 CONDITIONAL_METRIC = "conditional_fabrication_rate"
 
+# A programme with fewer labelled records than this, for a task, is left out of the corrected
+# population and reported automated-only: a correction resting on a handful of human values
+# has an interval that does not mean what it says. Where the number comes from, and what it
+# does not buy for a metric near 0 or 1, is tests/eval/sweep_dsl_min_labelled.py, which
+# asserts that the value here is still the one its simulation picks.
+MIN_LABELLED = 30
+
 # The sensitivity specification for retrieval: pi by programme x panel-size half. A
 # programme is split at its median panel size only if each half then holds this many labelled
 # records; otherwise it keeps the one pi of the main specification, so no cell is ever empty.
@@ -120,6 +133,7 @@ ESTIMATE_COLUMNS = [
     "dsl_pi_panel_size_se",
     "ess_gain",
     "ci_level",
+    "min_labelled",
     "source_labels",
     "evaluator_run_id",
     "prediction_id",
@@ -731,6 +745,17 @@ def main() -> int:
         ),
     )
     ap.add_argument(
+        "--min-labelled",
+        type=int,
+        default=MIN_LABELLED,
+        metavar="N",
+        help=(
+            "Labelled records a programme needs, per task, to be corrected (default "
+            f"{MIN_LABELLED}). Programmes below it are left out of every estimate and "
+            "reported automated-only. 1 corrects every programme that has a label."
+        ),
+    )
+    ap.add_argument(
         "--ci", type=float, default=0.95, help="Confidence level (default 0.95)."
     )
     ap.add_argument(
@@ -807,8 +832,12 @@ def main() -> int:
                 f"{', '.join(sorted(unknown))}.\n"
                 "  Add them to METRIC_LABELS in score_human_annotations.py."
             )
-        settings = {"ci_level": args.ci}
-        options = {"subgroups": SUBGROUPS, "ci_level": args.ci}
+        settings = {"ci_level": args.ci, "min_labelled": args.min_labelled}
+        options = {
+            "subgroups": SUBGROUPS,
+            "min_labelled": args.min_labelled,
+            "ci_level": args.ci,
+        }
         # Retrieval a second time, with pi by programme x panel-size half: the corrected
         # estimate under the other assumption about which panels got finished.
         under_panel_pi, panel_cells = {}, None
@@ -835,10 +864,17 @@ def main() -> int:
             )
 
         strata = [{"programme": s.pop("stratum"), **s} for s in dsl.strata_table(units)]
-        # What the task's whole-population rows are computed on: the programmes with a
-        # labelled record, or everything where there are none.
-        basis = [s for s in strata if s["n_labelled"]] or strata
-        n_uncorrected = sum(s["n_population"] for s in strata if not s["n_labelled"])
+        below_min = [
+            {k: s[k] for k in ("programme", "n_population", "n_labelled")}
+            for s in strata
+            if s["n_labelled"] < max(args.min_labelled, 1)
+        ]
+        n_uncorrected = sum(s["n_population"] for s in below_min)
+        # What the task's whole-population rows are computed on: the corrected programmes,
+        # or everything where there are none.
+        basis = [
+            s for s in strata if s["n_labelled"] >= max(args.min_labelled, 1)
+        ] or strata
 
         # A metric the surrogate has no label for gets a row saying so and no numbers.
         flagged = [m for m in task_metrics(task) if m not in estimated]
@@ -873,6 +909,7 @@ def main() -> int:
             "metrics_not_estimated": flagged,
             **counts,
             "n_uncorrected": n_uncorrected,
+            "programmes_below_min_labelled": below_min,
             "strata": strata,
             "predictors": (
                 "automated metric value and programme"
@@ -885,6 +922,12 @@ def main() -> int:
         print(
             f"  {task} / {prediction_dir.name}: {counts['n_population']} records, "
             f"{counts['n_labelled']} with a human value, {counts['n_excluded']} excluded"
+            + (
+                f"; {len(below_min)} programme(s) with fewer than {args.min_labelled} "
+                f"labelled left uncorrected ({n_uncorrected} records)"
+                if below_min
+                else ""
+            )
             + (f"; not estimated: {', '.join(flagged)}" if flagged else ""),
             file=sys.stderr,
         )
@@ -949,8 +992,8 @@ def main() -> int:
             "design-based supervised learning (Egami, Hinck, Stewart, Wei, NeurIPS 2023): "
             "mean of the pseudo-outcome g + (r / pi)(y - g), g a cross-fitted prediction "
             "of the human value; sandwich variance, normal intervals; unit = record, "
-            "stratum = programme (within task); strata with no labelled record are left "
-            "out of all estimates"
+            "stratum = programme (within task); strata with fewer than min_labelled "
+            "labelled records are left out of all estimates"
         ),
         learner=(
             f"L2 logistic regression (C = {dsl.LOGISTIC_C}) for a 0/1 human value, ridge "
@@ -979,6 +1022,7 @@ def main() -> int:
             "conservative for the corpus as a fixed list"
         ),
         subgroups=list(SUBGROUPS),
+        min_labelled=args.min_labelled,
         filters={
             "response_status": "submitted",
             "calibration": "included, majority-consolidated by pragmata",

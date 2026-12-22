@@ -348,6 +348,71 @@ def check_flags() -> None:
     )
 
 
+def check_min_labelled() -> None:
+    """A stratum below the cutoff is treated exactly as one with no labels: left out."""
+    units = table(
+        [("A", i < 10, i % 2 if i < 10 else NAN, (i // 2) % 2) for i in range(40)]
+        + [("B", i < 3, i % 2 if i < 3 else NAN, i % 3 == 0) for i in range(30)]
+        + [("C", False, NAN, i % 4 == 0) for i in range(20)]
+    )
+    units["name"] = units["stratum"]
+    units["group"] = (["x"] * 5 + ["y"] * 35) + ["y"] * 30 + ["z"] * 20
+    estimands = [Estimand("m", "y", "q")]
+
+    def run(**options) -> list[dict]:
+        return dsl.estimate(units, estimands, subgroups=("name", "group"), **options)
+
+    # Off by default, and 0 and 1 are both "off": a stratum needs one label to be corrected
+    # at all.
+    default = pd.DataFrame(run())
+    assert pd.DataFrame(run(min_labelled=0)).equals(default)
+    assert pd.DataFrame(run(min_labelled=1)).equals(default)
+    assert set(default["status"]) == {
+        dsl.STATUS_OK,
+        dsl.STATUS_PARTLY_UNCORRECTED,
+        dsl.STATUS_UNCORRECTED,
+    }
+
+    rows = {(r["subgroup"], r["level"]): r for r in run(min_labelled=5)}
+    # B's three labels are too few. The whole-population row is now stratum A's alone -
+    # human-only, automated-only and DSL on the same 40 units, g fitted on A's labels and
+    # not on B's - and says what it left out.
+    overall = rows[("all", "all")]
+    assert overall["status"] == dsl.STATUS_PARTLY_UNCORRECTED
+    assert (overall["n_population"], overall["n_labelled"]) == (40, 10)
+    assert overall["n_uncorrected"] == 50
+    (alone,) = dsl.estimate(units[units["stratum"] == "A"], estimands)
+    for column, value in alone.items():
+        if column not in ("status", "n_uncorrected"):
+            assert overall[column] == value, column
+
+    # B keeps its row: the automated estimate with its interval, its counts, and no
+    # human-only or corrected number to be tempted by. C, with no label, as before.
+    thin, bare = rows[("name", "B")], rows[("name", "C")]
+    assert thin["status"] == dsl.STATUS_BELOW_MIN
+    assert bare["status"] == dsl.STATUS_UNCORRECTED
+    for row, stratum, n_labelled in ((thin, "B", 3), (bare, "C", 0)):
+        members = units["stratum"] == stratum
+        assert (row["n_population"], row["n_labelled"]) == (members.sum(), n_labelled)
+        assert row["n_uncorrected"] == members.sum()
+        assert close(row["automated_only"], units.loc[members, "q"].mean())
+        assert row["automated_only_ci_low"] < row["automated_only_ci_high"]
+        for column in ("human_only", "human_only_se", "dsl", "dsl_ci_low", "ess_gain"):
+            assert np.isnan(row[column]), column
+
+    # A subgroup across strata keeps its corrected part (y: 35 units of A) and counts the
+    # rest; one that lies wholly outside (z, in C) is automated-only.
+    assert rows[("group", "x")]["status"] == dsl.STATUS_OK
+    across = rows[("group", "y")]
+    assert across["status"] == dsl.STATUS_PARTLY_UNCORRECTED
+    assert (across["n_population"], across["n_uncorrected"]) == (35, 30)
+    assert rows[("group", "z")]["status"] == dsl.STATUS_UNCORRECTED
+    print(
+        "min_labelled: off at 0 and 1; a stratum below it is left out of every estimate "
+        "and keeps an automated-only row (below_min_labelled) - ok"
+    )
+
+
 def check_intervals() -> None:
     """No interval where there is nothing to estimate a variance from; pi by a finer cell."""
     # One labelled unit in a subgroup: its estimates exist, a variance from one unit does
@@ -770,8 +835,9 @@ def check_small_stratum(reps: int) -> None:
     """Few labels in a large stratum: still unbiased, the interval a little short.
 
     The same population, but the stratum holding 40% of the units has 8 labelled units
-    instead of 60. Reported so that nobody reads a DSL interval without looking at the
-    labelled count per stratum first.
+    instead of 60. `sweep_dsl_min_labelled.py` walks this count from 5 to 120 for several
+    kinds of metric, and is where the script's cutoff on labelled records per programme
+    comes from; this is the one point of it kept under an assert.
     """
     few = np.array([8, 40, 75, 100])
     results = simulate(
@@ -810,6 +876,7 @@ def main() -> int:
     check_folds()
     check_determinism()
     check_flags()
+    check_min_labelled()
     check_intervals()
     check_balance()
     check_rates(args.reps)
