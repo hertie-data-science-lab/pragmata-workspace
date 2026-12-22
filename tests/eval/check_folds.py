@@ -3,9 +3,18 @@
 
   PRAGMATA_EVAL_SRC=<pragmata checkout>/src .venv/bin/python tests/eval/check_folds.py
 
+One `ok` line per check on stdout; the scripts' own progress goes to stderr.
+
 Needs what the eval scripts themselves need - the workspace venv and the pragmata eval pin,
 because item labels are consolidated by pragmata's own code - and nothing else: no export,
 no GPU. Every row is generated here, so nothing in this file is annotation data.
+
+The staging and run checks write under a scratch directory inside data/ (gitignored, removed
+afterwards) and point the scripts' path constants at it, so nothing real is read or
+overwritten. Training runs for real up to the tlmtc call - pragmata's settings,
+its frame validation and its transforms included - where a stand-in takes over and asserts
+what tlmtc would have been handed. What a GPU run still has to show is listed in
+docs/synthetic-evaluators.md.
 
 The synthetic export is built to contain the cases the fold builder exists for: a query
 with two different bot answers (two `record_uuid`s), grounding records whose query was
@@ -16,6 +25,7 @@ could avoid it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unicodedata
 from pathlib import Path
 
@@ -37,6 +48,7 @@ import audit_query_answers as aq
 import build_folds as bf
 import eval_common as ec
 import train_evaluators as te
+import workspace as ws
 
 K = 5
 SEED = 42
@@ -1049,6 +1061,450 @@ def check_cli(pooled) -> None:
         assert "Frage" not in failed.stdout + failed.stderr
 
 
+def _write_assignment(
+    directory: Path, exports: Path, corpus=None, k=K, seed=SEED, repetitions=R
+) -> Path:
+    """An assignment for an export tree and the sidecar load_folds needs, built
+    in-process. With ``corpus`` every record is traced to its query, as a build on the
+    pinned freeze requires. Written whether or not its folds can be trained - which
+    `build_folds.py` itself would refuse - so that staging can be shown to refuse too."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "folds.csv"
+    pooled = ec.pool_submitted(exports)
+    result = bf.build(
+        pooled,
+        bf.record_queries(pooled, corpus),
+        k=k,
+        seed=seed,
+        repetitions=repetitions,
+    )
+    result["assignment"].to_csv(path, index=False, lineterminator="\n")
+    sidecar = {
+        "k": k,
+        "seed": seed,
+        "repetitions": repetitions,
+        "rep_seeds": result["seeds"],
+        "deal_seeds": [draw["deal_seed"] for draw in result["draws"]],
+        "draws": result["draws"],
+        "query_key_version": ec.QUERY_KEY_VERSION,
+        **ec.export_stamp(exports),
+        "output_sha256": ws.sha256_file(path),
+    }
+    ec.sidecar_path(path).write_text(json.dumps(sidecar))
+    return path
+
+
+def _item_ids(frame: pd.DataFrame, task: str, tlmtc_shaped: bool = False) -> set:
+    """The identities of a frame's items; a tlmtc-shaped retrieval frame names its record
+    `split_group`."""
+    keys = list(ec.ITEM_KEYS[task])
+    if tlmtc_shaped and task == "retrieval":
+        keys[0] = "split_group"
+    return set(frame[keys].itertuples(index=False, name=None))
+
+
+def check_fold_staging(exports: Path, folds_path: Path) -> None:
+    pool = ec.pool_submitted(exports)
+    folds = ec.load_folds(folds_path)[0].set_index("record_uuid")
+    labels = {task: bf.item_labels(pool[task], task) for task in ec.TASKS}
+    held_out_items = {task: [] for task in ec.TASKS}
+
+    for fold in range(K):
+        assert te.combine_fold(exports, fold, folds_path) == 0
+        for task in ec.TASKS:
+            in_fold = pool[task]["record_uuid"].map(folds["fold"]) == fold
+            training_path, training_sidecar = te._training_csv(task, fold)
+            heldout_path, heldout_sidecar = te._heldout_csv(
+                task, fold, training_sidecar
+            )
+            training = pd.read_csv(training_path)
+            heldout = pd.read_csv(heldout_path)
+
+            # The training CSV is exactly the pooled rows outside the fold, export-shaped.
+            assert len(training) == int((~in_fold).sum()), (task, fold)
+            assert _item_ids(training, task) == _item_ids(pool[task][~in_fold], task)
+            assert not set(training["record_uuid"]) & set(
+                folds.index[folds["fold"] == fold]
+            )
+            # The held-out file is exactly the fold's items, tlmtc-shaped, one row each.
+            trained = [f"label_{label}" for label in ec.TRAINED_LABELS[task]]
+            assert list(heldout.columns[:3]) == ["text", "text_pair", "split_group"]
+            assert [c for c in heldout if c.startswith("label_")] == trained
+            ids = _item_ids(heldout, task, tlmtc_shaped=True)
+            assert len(ids) == len(heldout)
+            assert ids == _item_ids(pool[task][in_fold], task), (task, fold)
+            assert heldout[trained].isin([0, 1]).all().all()
+            assert (heldout[trained].nunique() == 2).all(), "both classes, every label"
+            # ...carrying the same consolidated labels the feasibility report counted.
+            renamed = heldout.rename(
+                columns={"split_group": "record_uuid"} if task == "retrieval" else {}
+            )
+            merged = renamed.merge(
+                labels[task], on=list(ec.ITEM_KEYS[task]), validate="1:1"
+            )
+            assert len(merged) == len(heldout)
+            for label in ec.TRAINED_LABELS[task]:
+                assert (merged[f"label_{label}"] == merged[label]).all(), (task, label)
+            # Queries never cross the fold; grounding and generation group on the query.
+            if task == "retrieval":
+                assert "split_group" not in training.columns
+            else:
+                key = training["record_uuid"].map(folds["query_key"])
+                assert (training["split_group"] == key).all()
+                assert not set(training["split_group"]) & set(heldout["split_group"])
+            for sidecar in (training_sidecar, heldout_sidecar):
+                assert sidecar["fold"] == fold and sidecar["k"] == K
+                assert sidecar["rep"] == 0 and sidecar["rep_seed"] == SEED
+                assert sidecar["folds_sha256"] == ws.sha256_file(folds_path)
+                # The generated tree stands where the pinned freeze stands, so it is
+                # stamped as the freeze - and by content, not only by date.
+                assert sidecar["freeze_date"] == ec.FREEZE_DATE
+                assert sidecar["canonical_freeze"] is True
+                assert sidecar["export_sha256"] == ec.export_sha256(exports)
+            held_out_items[task].append(ids)
+
+    # Over all folds: every item held out exactly once.
+    for task in ec.TASKS:
+        sizes = sum(len(ids) for ids in held_out_items[task])
+        union = set().union(*held_out_items[task])
+        assert sizes == len(union) == len(labels[task]), task
+
+    # Another repetition is staged beside the primary one, never over it: its own
+    # directory, its own partition, its own seed, and the same fold number holds out
+    # other queries.
+    before = {
+        path: ws.sha256_file(path) for path in sorted(te._fold_dir(0, 0).iterdir())
+    }
+    assert te.combine_fold(exports, 0, folds_path, rep=1) == 0
+    assert before == {
+        path: ws.sha256_file(path) for path in sorted(te._fold_dir(0, 0).iterdir())
+    }
+    of_rep = ec.load_folds(folds_path, 1)[0].set_index("record_uuid")
+    for task in ec.TASKS:
+        in_fold = pool[task]["record_uuid"].map(of_rep["fold"]) == 0
+        training_path, training_sidecar = te._training_csv(task, 0, rep=1)
+        heldout_path, heldout_sidecar = te._heldout_csv(
+            task, 0, training_sidecar, rep=1
+        )
+        assert training_path.parent == te._fold_dir(1, 0) != te._fold_dir(0, 0)
+        ids = _item_ids(pd.read_csv(heldout_path), task, tlmtc_shaped=True)
+        assert ids == _item_ids(pool[task][in_fold], task), task
+        assert ids != held_out_items[task][0], task
+        assert _item_ids(pd.read_csv(training_path), task) == _item_ids(
+            pool[task][~in_fold], task
+        )
+        for sidecar in (training_sidecar, heldout_sidecar):
+            assert (sidecar["rep"], sidecar["fold"]) == (1, 0)
+            assert sidecar["rep_seed"] == SEED + 1
+    _refuses(
+        lambda: te.combine_fold(exports, 0, folds_path, rep=R),
+        f"there is no repetition {R}",
+    )
+
+
+def _stand_in_tlmtc(calls: dict) -> types.ModuleType:
+    """A `tlmtc` that trains nothing, and checks what it was handed.
+
+    The assertions restate tlmtc 0.4.2's own input contract for a run with a separate test
+    file (data_pipeline.split_data, data_contracts.MULTILABEL_SCHEMA): the same ordered
+    label columns and text layout on both sides, both classes in every label column, and a
+    split_group column that is on both sides or neither and shares no value.
+    """
+
+    def label_columns(frame):
+        return [c for c in frame.columns if c.startswith("label_")]
+
+    def train_tlmtc(
+        labeled_data, *, work_dir, raw_test_csv=None, run_id=None, **kwargs
+    ):
+        assert isinstance(labeled_data, pd.DataFrame)
+        test = None
+        if raw_test_csv is None:
+            # A single-split run: tlmtc cuts its own test split and invents the run id.
+            run_id = f"single-{len(calls.setdefault('single', [])):02d}"
+            calls["single"].append(run_id)
+        else:
+            test = pd.read_csv(raw_test_csv)
+            assert label_columns(labeled_data) == label_columns(test)
+            assert len(label_columns(test)) >= 2
+            for frame in (labeled_data, test):
+                assert {"text", "text_pair", "split_group"} <= set(frame.columns)
+                assert (frame[label_columns(frame)].nunique() == 2).all()
+                assert (
+                    frame["split_group"].map(lambda v: isinstance(v, str) and v).all()
+                )
+            assert not set(labeled_data["split_group"]) & set(test["split_group"])
+        assert 0 < kwargs["validation_size"] < 1
+        run_dir = Path(work_dir) / "train_outputs" / run_id
+        run_dir.mkdir(parents=True)
+        # The Trainer state tlmtc leaves beside its checkpoints: an early one and the
+        # last, which is the one the best validation value is read from.
+        for step, best in ((10, 0.61), (30, 0.74)):
+            checkpoint = run_dir / "logs" / f"checkpoint-{step}"
+            checkpoint.mkdir(parents=True)
+            (checkpoint / "trainer_state.json").write_text(
+                json.dumps(
+                    {
+                        "global_step": step,
+                        "epoch": step / 10,
+                        "best_metric": best,
+                        "best_model_checkpoint": str(
+                            run_dir / "logs" / "checkpoint-20"
+                        ),
+                    }
+                )
+            )
+        calls["train"] = {
+            "labeled_data": labeled_data,
+            "test": test,
+            "run_id": run_id,
+            "kwargs": kwargs,
+        }
+        return types.SimpleNamespace(
+            paths=types.SimpleNamespace(run_id=run_id, run_dir=run_dir)
+        )
+
+    module = types.ModuleType("tlmtc")
+    module.train_tlmtc = train_tlmtc
+    return module
+
+
+def use_stand_in_tlmtc() -> dict:
+    """Install the stand-in; returns the dict it records its calls in."""
+    calls: dict = {}
+    sys.modules["tlmtc"] = _stand_in_tlmtc(calls)
+    ec.require_gpu = lambda **_: None  # the stand-in needs none
+    return calls
+
+
+def check_fold_runs(exports: Path, folds_path: Path) -> None:
+    calls = use_stand_in_tlmtc()
+
+    for task in ec.TASKS:
+        assert te.train(task, fold=1) == 0
+        identity = te.fold_run(task, 0, 1, SEED)
+        run_id = identity.run_id
+        assert run_id == f"{task}-rep0-fold1-s42-c{identity.config_sha256[:8]}"
+        handed = calls["train"]
+        assert handed["run_id"] == run_id
+        # The primary repetition's seed, which is the pinned one, in all three places a
+        # seed is read.
+        assert SEED == te._task_config(task)["train_kwargs"]["random_seed"] == 42
+        assert handed["kwargs"]["random_seed"] == 42
+        assert handed["kwargs"]["trainer_args"] == {"seed": 42, "data_seed": 42}
+        # What reached tlmtc is the staged pair: the fold's items as the test file, and the
+        # remainder's items - consolidated by pragmata on the way - as the training frame.
+        heldout = pd.read_csv(te._fold_dir(0, 1) / f"{task}.heldout.csv")
+        pd.testing.assert_frame_equal(handed["test"], heldout)
+        staged = pd.read_csv(te._fold_dir(0, 1) / f"{task}.csv")
+        assert len(handed["labeled_data"]) == len(_item_ids(staged, task))
+
+        record = json.loads(
+            (ec.TRAIN_OUTPUTS / run_id / "train_provenance.workspace.json").read_text()
+        )
+        assert record["run_id"] == run_id and record["fold"] == 1 and record["k"] == K
+        assert record["folds_sha256"] == ws.sha256_file(folds_path)
+        assert record["seed"] == 42
+        assert record["rep"] == 0 and record["rep_seed"] == 42
+        assert record["config_sha256"] == identity.config_sha256
+        assert record["trained_labels"] == list(ec.TRAINED_LABELS[task])
+        assert ec.recorded_fold_run_id(record) == run_id
+        assert record["inner_validation"] == {
+            "metric": "roc_auc_macro",
+            "best": 0.74,
+            "best_checkpoint": "checkpoint-20",
+            "epochs_run": 3.0,
+            "source": "logs/checkpoint-30/trainer_state.json",
+        }
+        assert record["config"]["train_kwargs"]["run_id"] == run_id
+        assert record["config"]["train_kwargs"]["raw_test_csv"].endswith(
+            f"rep0-fold1/{task}.heldout.csv"
+        )
+        assert record["trained_labels"] == list(ec.TRAINED_LABELS[task])
+        # A fold is never retrained in place: tlmtc would reuse the old split parquets.
+        _refuses(lambda task=task: te.train(task, fold=1), "already exists")
+
+    # A run of another repetition trains at THAT repetition's seed, on that repetition's
+    # fold, under an id that names both: the repetition's seed reaches every place one is
+    # read without being asked for.
+    first = te.fold_run("generation", 0, 1, SEED)
+    assert te.train("generation", fold=0, rep=1) == 0
+    of_rep = te.fold_run("generation", 1, 0, SEED + 1)
+    assert of_rep.config_sha256 == first.config_sha256
+    assert of_rep.run_id == f"generation-rep1-fold0-s43-c{first.config_sha256[:8]}"
+    handed = calls["train"]
+    assert handed["run_id"] == of_rep.run_id
+    assert handed["kwargs"]["random_seed"] == SEED + 1
+    assert handed["kwargs"]["trainer_args"] == {
+        "seed": SEED + 1,
+        "data_seed": SEED + 1,
+    }
+    pd.testing.assert_frame_equal(
+        handed["test"], pd.read_csv(te._fold_dir(1, 0) / "generation.heldout.csv")
+    )
+    record = json.loads(
+        (
+            ec.TRAIN_OUTPUTS / of_rep.run_id / "train_provenance.workspace.json"
+        ).read_text()
+    )
+    assert (record["rep"], record["fold"], record["seed"]) == (1, 0, SEED + 1)
+    assert record["rep_seed"] == SEED + 1
+    assert ec.recorded_fold_run_id(record) == of_rep.run_id
+    # The repetition is in the id in its own right: the same fold number at the same
+    # seed is still another run.
+    assert te.fold_run("generation", 1, 1, SEED).run_id != first.run_id
+
+    # A seed asked for is a second run beside the first: same configuration hash, its
+    # own id, and the seed in every place one is read.
+    assert te.train("generation", fold=1, seed=7) == 0
+    second = te.fold_run("generation", 0, 1, 7)
+    assert second.config_sha256 == first.config_sha256
+    assert second.run_id == first.run_id.replace("-s42-", "-s7-")
+    assert calls["train"]["run_id"] == second.run_id
+    assert calls["train"]["kwargs"]["random_seed"] == 7
+    assert calls["train"]["kwargs"]["trainer_args"] == {"seed": 7, "data_seed": 7}
+    for single_split in (
+        lambda: te.train("generation", seed=7),
+        lambda: te.train("generation", rep=1),
+    ):
+        _refuses(single_split, "--seed and --rep belong to a fold run")
+    # Anything else in the configuration is another configuration, and another id.
+    changed = te._task_config("generation")
+    changed["train_kwargs"]["train_epochs"] += 1
+    assert te.fold_run("generation", 0, 1, SEED, config=changed).run_id != first.run_id
+
+
+def check_fold_guards(exports: Path, folds_path: Path, pooled, base: Path) -> None:
+    # An assignment from another export is refused, in either direction.
+    _folds, sidecar = ec.load_folds(folds_path)
+    other = base / "other-folds" / "folds.csv"
+    other.parent.mkdir()
+    on_disk = pd.read_csv(folds_path, dtype={"record_uuid": str, "query_key": str})
+    on_disk.iloc[1:].to_csv(other, index=False, lineterminator="\n")
+    sidecar = {**sidecar, "output_sha256": ws.sha256_file(other)}
+    ec.sidecar_path(other).write_text(json.dumps(sidecar))
+    _refuses(
+        lambda: te.combine_fold(exports, 0, other), "1 annotated record(s) have no"
+    )
+    _refuses(lambda: te.combine_fold(exports, K, folds_path), "outside this assignment")
+
+    # A fold whose held-out part lacks a class is refused whole, before anything is written.
+    scarce = {task: frame.copy() for task, frame in pooled.items()}
+    positives = scarce["generation"].loc[
+        scarce["generation"]["unsafe_content"], "record_uuid"
+    ]
+    scarce["generation"].loc[
+        scarce["generation"]["record_uuid"].isin(positives.unique()[3:]),
+        "unsafe_content",
+    ] = False
+    scarce_exports = base / "scarce-exports"
+    write_export_tree(scarce, scarce_exports)
+    scarce_folds = _write_assignment(base / "scarce-folds", scarce_exports)
+    counts = ec.load_folds(scarce_folds)[0].merge(
+        scarce["generation"]
+        .groupby("record_uuid")["unsafe_content"]
+        .max()
+        .reset_index()
+    )
+    # Three positives cannot reach five folds, however they are dealt.
+    empty = sorted(set(range(K)) - set(counts.loc[counts["unsafe_content"], "fold"]))
+    assert len(empty) >= 2
+    before = sorted(p.name for p in te._fold_dir(0, empty[0]).iterdir())
+    _refuses(
+        lambda: te.combine_fold(scarce_exports, empty[0], scarce_folds),
+        "label_unsafe_content has 0 positive",
+    )
+    assert sorted(p.name for p in te._fold_dir(0, empty[0]).iterdir()) == before
+
+    # Rebuilding the assignment makes everything staged from the old one stale.
+    te._training_csv("retrieval", 0)
+    _write_assignment(folds_path.parent, exports, seed=SEED + 1)
+    _refuses(lambda: te._training_csv("retrieval", 0), "folds moved after staging")
+
+
+@contextlib.contextmanager
+def scratch_workspace(pooled, corpus):
+    """A generated workspace under data/ (gitignored): an export tree and an
+    assignment, with the scripts' path constants pointed at it. Yields (base, exports,
+    folds_path); everything is removed and the constants restored afterwards.
+
+    The export tree is put where the pinned freeze would be, inside the scratch
+    workspace, so it is the canonical tree as far as the scripts can tell and everything
+    staged from it carries the freeze stamp. A tree anywhere else is a development tree,
+    which is what check_fold_guards.py stages to see it refused."""
+    base = ws.DATA_DIR / f".check-folds-{os.getpid()}"
+    exports = base / "annotation" / "exports-frozen" / ec.FREEZE_DATE
+    saved = (
+        ec.FROZEN_EXPORTS,
+        ws.DATA_DIR,
+        te.TRAINING_INPUTS,
+        ec.TRAIN_OUTPUTS,
+    )
+    try:
+        write_export_tree(pooled, exports)
+        ec.FROZEN_EXPORTS = exports
+        ws.DATA_DIR = base
+        folds_path = _write_assignment(base / "folds", exports, corpus)
+        te.TRAINING_INPUTS = base / "eval-inputs" / "training"
+        ec.TRAIN_OUTPUTS = base / "eval" / "train_outputs"
+        yield base, exports, folds_path
+    finally:
+        (
+            ec.FROZEN_EXPORTS,
+            ws.DATA_DIR,
+            te.TRAINING_INPUTS,
+            ec.TRAIN_OUTPUTS,
+        ) = saved
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def check_fold_pipeline(pooled, corpus) -> None:
+    with scratch_workspace(pooled, corpus) as (base, exports, folds_path):
+        for name, check in {
+            "fold staging partitions the pool": check_fold_staging,
+            "fold runs, up to the tlmtc call": check_fold_runs,
+        }.items():
+            check(exports, folds_path)
+            print(f"ok  {name}")
+        check_fold_guards(exports, folds_path, pooled, base)
+        print("ok  fold guards")
+    with scratch_workspace(refused_first_draw(pooled, corpus), corpus) as scratch:
+        check_redrawn_fold_run(*scratch[1:])
+        print("ok  a redrawn repetition trains at its own seed")
+
+
+def check_redrawn_fold_run(exports: Path, folds_path: Path) -> None:
+    # Repetition 0 of this export was dealt at another seed than its own, because the
+    # plain deal left the last fold without a positive of a trained label. The fold is
+    # staged from the deal that was kept, so its held-out file has both classes...
+    task, label = REFUSED_LABEL
+    sidecar = ec.load_folds(folds_path)[1]
+    assert sidecar["draws"][0]["n_rejected"] > 0
+    assert sidecar["deal_seeds"][0] != SEED == ec.rep_seed(sidecar, 0)
+    assert te.combine_fold(exports, K - 1, folds_path) == 0
+    heldout = pd.read_csv(te._fold_dir(0, K - 1) / f"{task}.heldout.csv")
+    assert heldout[f"label_{label}"].nunique() == 2
+    # ...and its run trains at the repetition's own seed, 42, in every place a seed is
+    # read and in its id: how many draws were rejected changes the folds and not the seed.
+    calls = use_stand_in_tlmtc()
+    assert te.train(task, fold=K - 1) == 0
+    identity = te.fold_run(task, 0, K - 1, SEED)
+    assert (
+        identity.run_id == f"{task}-rep0-fold{K - 1}-s42-c{identity.config_sha256[:8]}"
+    )
+    handed = calls["train"]
+    assert handed["run_id"] == identity.run_id
+    assert handed["kwargs"]["random_seed"] == SEED
+    assert handed["kwargs"]["trainer_args"] == {"seed": SEED, "data_seed": SEED}
+    record = json.loads(
+        (
+            ec.TRAIN_OUTPUTS / identity.run_id / "train_provenance.workspace.json"
+        ).read_text()
+    )
+    assert record["seed"] == record["rep_seed"] == SEED
+    assert record["folds_sha256"] == ws.sha256_file(folds_path)
+
+
 def _refuses(call, fragment: str) -> None:
     try:
         call()
@@ -1089,6 +1545,7 @@ def main() -> int:
     for name, check in checks.items():
         check()
         print(f"ok  {name}")
+    check_fold_pipeline(pooled, corpus)
     return 0
 
 

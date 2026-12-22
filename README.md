@@ -57,9 +57,9 @@ make eval-catalog              # corpus_catalog.csv from the publikationsbot vec
 make eval-deliverables         # all seven deliverable targets, including the model side below
 
 # Synthetic evaluators  (train + apply; GPU host where marked - see docs/synthetic-evaluators.md)
-make eval-train-inputs         # pool the frozen export per task -> data/eval-inputs/training/
+make eval-train-inputs         # pool the frozen export per task -> data/eval-inputs/training/  (FOLD=<k> REP=<r>: one fold)
 make eval-train-seqlen         # diagnostic: sequence-length truncation per task
-make eval-train                # train one evaluator (TASK= required; grounding 2+ hours; GPU host)
+make eval-train                # train one evaluator (TASK= required, FOLD=<k> REP=<r> for a cross-fit run; grounding 2+ hours; GPU host)
 make eval-folds                # build the cross-fitting folds -> configs/eval/folds/  (K= REPS= SEED=)
 make eval-audit-queries        # audit: what can straddle a split or a fold, as counts  (FOLDS= REP=)
 make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus)

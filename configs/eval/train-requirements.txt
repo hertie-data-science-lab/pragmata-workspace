@@ -2,10 +2,10 @@
 #
 # NOT part of uv.lock, and it cannot be: this workspace's lock resolves torch 2.12.0+cu130
 # (transitively, via sentence-transformers) and pins it in `constraint-dependencies` because
-# that lock freezes the environment behind the published human-label numbers. Training needs a
-# CUDA build the GPU host's driver can actually run, and one lock cannot hold two torch
-# versions - uv refuses with "you require torch==2.9.1 and torch==2.12.0". So the training
-# environment is resolved separately and pinned here.
+# that lock freezes the environment behind the published human-label numbers. The evaluators
+# were trained on torch 2.9.1+cu128, and one lock cannot hold two torch versions - uv refuses
+# with "you require torch==2.9.1 and torch==2.12.0". So the training environment is resolved
+# separately and pinned here.
 #
 # Install into a venv OUTSIDE this repo, so uv does not pick up the constraints above:
 #
@@ -16,12 +16,18 @@
 #       -r /workspace/configs/eval/train-requirements.txt
 #
 # torch goes FIRST and from the cu128 index: installing tlmtc[train] first pulls the default
-# PyPI torch, which is a cu130 build the driver cannot use. See docs/synthetic-evaluators.md.
+# PyPI torch, which is a cu130 build and not the pinned one. See docs/synthetic-evaluators.md.
 #
-# On the CUDA build: the GPU host's driver is 535.309.01, i.e. CUDA 12.2 native. cu128 wheels
-# run on it through CUDA 12.x minor-version compatibility - verified on ds01, including a real
-# GPU matmul. torch 2.9 is also the floor tlmtc[train] declares (torch<3.0,>=2.9); the 2.8.0
-# in the original handover notes silently violated that.
+# On the CUDA build: cu128 was chosen when the GPU host's driver was 535.309.01 (CUDA 12.2),
+# which could not run a cu130 build. The host is now on driver 580.178.04 (CUDA 13.0) and that
+# reason is gone; the pin is kept so that a retrained evaluator comes out of the environment
+# the existing ones did. It runs on the current driver - verified on ds01: torch 2.9.1+cu128,
+# CUDA available, a training run through. torch 2.9 is also the floor tlmtc[train] declares
+# (torch<3.0,>=2.9); the 2.8.0 in the original handover notes silently violated that.
+#
+# pragmata is pinned over https. The repository is public, and a fresh container holds no
+# GitHub key, so a git+ssh:// URL fails there. `uv pip freeze` writes the URL a package was
+# installed from: keep the scheme when regenerating.
 #
 # Generated with `uv pip freeze` from the verified container environment. Regenerate the same
 # way after any deliberate change, and re-run all three tasks.
@@ -124,7 +130,7 @@ pandas==3.0.5
 pandera==0.32.1
 peft==0.20.0
 pillow==12.3.0
-pragmata @ git+ssh://git@github.com/bertelsmannstift/pragmata.git@f0e355eb25be7e6c1ce9bbdeee76be9df0d3ad1f
+pragmata @ git+https://github.com/bertelsmannstift/pragmata.git@f0e355eb25be7e6c1ce9bbdeee76be9df0d3ad1f
 propcache==0.5.2
 psutil==7.2.2
 pyarrow==23.0.1

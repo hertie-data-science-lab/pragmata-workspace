@@ -29,6 +29,18 @@ Evaluation-stage configs. Mirrors `configs/annotation/`.
   itself (`checkpoint`, `sequence_length`, and the rest). Nothing here knows which keys `tlmtc`
   reads, so a key it ignores is accepted in silence and the run reports no error.
 
+`make eval-train FOLD=<k>` adds two keys to `train_kwargs` that are per-run facts and so are
+not in these files: `raw_test_csv`, the staged held-out fold, and `run_id`,
+`<task>-rep<r>-fold<k>-s<seed>-c<hash>`. The hash is over everything else here plus the labels
+trained, so editing any value in `training/` makes a different run id: the runs of one
+cross-fit are found by it, and a run trained before the edit is no longer one of them. The
+seed is written to `random_seed` and to `trainer_args.seed` / `trainer_args.data_seed`, the
+three places one is read.
+Under them `test_size` is one of those silently ignored keys - tlmtc makes no test split when
+it is given a test file - and `validation_size` is a share of the fold's training remainder
+rather than of the whole pool. See
+[training one fold](../../docs/synthetic-evaluators.md#training-one-fold).
+
 That silence is why `make eval-train` echoes the whole merged config to stderr at run start and
 records it in `train_provenance.workspace.json` inside the run directory: a setting that did
 nothing is at least visible beside the metrics it did not affect.

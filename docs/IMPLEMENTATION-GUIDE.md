@@ -54,7 +54,7 @@ The `pragmata-workspace` repository is public, so the actual identifier values -
 | **Publikationsbot** | Service URL in `.env` (`PUBLIKATIONSBOT_URL`); the production endpoint is an Azure Container App • Auth = an Azure AD bearer, fetched with `az account get-access-token --resource https://graph.microsoft.com`. See `scripts/annotation/run_bot.py`. NB the operator needs `az login` in the tenant and an authorised account • Parallelism in use: `N_PARALLEL_BOTS=4` (`configs/settings.conf`) - more than that caused service instability. |
 | **Argilla** | URL + API key in `.env` (`ARGILLA_API_URL`, `ARGILLA_API_KEY`) • Co-located on the CPU annotation VM (not separately hosted): Docker Compose (project `annotation`) from the `pragmata` checkout's `deploy/annotation/docker-compose.dev.yml`, serving port 6900, with Postgres, Redis and Elasticsearch beside it - how to bring it up is [§3.4](#34-bring-up-the-argilla-instance) • State: named Docker volumes on the VM's OS disk • Backups: `argilla_backup/<UTC-timestamp>/` in the workspace, from `make annotation-backup` |
 | **Azure Blob Storage** | Account/container/SAS in `.env` (`EVAL_BLOB_*`); container is private and IP-allowlisted; SAS is data-plane only, no `az login` • The SAS is container-scoped and HTTPS-only (and expires mid-2027) • hosted within Bertelsmann network|
-| **GPU evaluation host** | A shared bare-metal GPU server in the Hertie Data Science Lab: Ubuntu 22.04.5 LTS (kernel 6.8), 4 × NVIDIA A100-PCIE-40GB, AMD EPYC 7742 (64C/128T), 503 GB RAM, 3.5 TB NVMe • Driver 535.309.01 (NB: this makes CUDA 12.2 the host ceiling). Evaluation runs in containers with runtime (`nvidia-container-toolkit` 1.19.1) • The checkout is shared between users by POSIX ACL, which is why `make venv-setup` exists (see §3.2) |
+| **GPU evaluation host** | A shared bare-metal GPU server in the Hertie Data Science Lab: Ubuntu 22.04.5 LTS (kernel 6.8), 4 × NVIDIA A100-PCIE-40GB, AMD EPYC 7742 (64C/128T), 503 GB RAM, 3.5 TB NVMe • Driver 580.178.04 (CUDA 13.0; it was 535.309.01, a CUDA 12.2 ceiling, when the training environment was pinned to a cu128 build - see [evaluators](synthetic-evaluators.md#the-gpu-training-environment-and-why-the-workspace-venv-cannot-train)). Evaluation runs in containers with runtime (`nvidia-container-toolkit` 1.19.1) • The checkout is shared between users by POSIX ACL, which is why `make venv-setup` exists (see §3.2) |
 
 ## 3. Prepare the repositories and configuration
 
@@ -78,7 +78,7 @@ The eval pin is a git checkout we provide at `pin/eval-report-2026-07` (as two c
 
 > Use the target rather than a bare `uv sync`: it wraps `uv sync --frozen` and keeps uv's interpreter and wheel cache in `.uv/` in the checkout instead of `~/.local/share/uv` and `~/.cache/uv`. No practical difference on a single-user VM, but on a checkout shared between users by POSIX ACL it is what makes `.venv` readable by all of them - uv writes those per-user paths mode 700/711. Both paths are overridable from the environment.
 
-> NB: a GitHub SSH key with read access to `bertelsmannstift/pragmata` is required here, whichever `pragmata` you are installing - it is a `git+ssh://` dependency until the package is published to PyPI.
+> NB: a GitHub SSH key with read access to `bertelsmannstift/pragmata` is required here - `pyproject.toml` names it as a `git+ssh://` dependency until the package is published to PyPI. The GPU host's training environment is the exception: `configs/eval/train-requirements.txt` pins `pragmata` over `git+https://`, so a fresh container needs no key.
 > 
 > Here ends the exact-reproduction divergence. The rest of the setup is the same either way.
 
@@ -244,7 +244,7 @@ Inside the evaluation container:
 
     python -c "import torch; print(torch.cuda.is_available())"     # True
 
-The driver caps the usable CUDA version (§2.1), so a `False` here is usually an image/driver mismatch rather than a missing GPU.
+A `False` here is usually the wrong interpreter - the host's venv on the mounted workspace instead of the training venv - or an image/driver mismatch, rather than a missing GPU.
 
 ## 6. Generate and review the candidate dataset
 

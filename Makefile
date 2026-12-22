@@ -48,6 +48,9 @@
 #   make eval-train TASK=retrieval         # train one evaluator (grounding is 2+ hours)
 #   make eval-folds                        # the cross-fitting folds -> configs/eval/folds/
 #   make eval-audit-queries                # what can straddle a split or a fold? (counts, stdout)
+#   make eval-train-inputs FOLD=0          # one fold: its training remainder + held-out file
+#   make eval-train TASK=retrieval FOLD=0  # ...and its run, retrieval-rep0-fold0-s42-c<config>
+#   make eval-train TASK=retrieval FOLD=0 REP=1   # the same fold number in repetition 1
 # See docs/synthetic-evaluators.md for the per-task config and what was tried and rejected.
 #
 # Eval prediction (applying the trained evaluators: prediction runs on the GPU host in the same
@@ -226,19 +229,29 @@ eval-catalog: ## Eval: publikationsbot vector store -> corpus_catalog.csv (needs
 # published human-label numbers. So these run on the GPU host's own environment; the first
 # two are CPU-only and run anywhere.
 
-eval-train-inputs: ## Eval training: pool the frozen export per task -> data/eval-inputs/training/ (EXPORTS= to override the tree)
-	$(PY) scripts/eval/train_evaluators.py combine $(if $(EXPORTS),--exports $(EXPORTS),)
+# FOLD= switches a target from the single split to one run of the cross-fit; the fold
+# assignment comes from configs/eval/folds/ (FOLDS= for another). REP= names the repetition
+# of the folds, 0 - the primary one - when it is left out.
+eval-train-inputs: ## Eval training: pool the frozen export per task -> data/eval-inputs/training/ (EXPORTS= to override the tree; FOLD=<k> stages that fold's training remainder + held-out file -> training/rep<r>-fold<k>/, REP=<r> the repetition, default 0; FOLDS= to override the assignment)
+	$(PY) scripts/eval/train_evaluators.py combine $(if $(EXPORTS),--exports $(EXPORTS),) \
+	  $(if $(FOLD),--fold $(FOLD),) $(if $(REP),--rep $(REP),) \
+	  $(if $(FOLDS),--folds $(FOLDS),)
 
+# NONCANONICAL=1 on eval-train-seqlen, eval-train and eval-predict lets them read inputs
+# staged from a tree that is not the pinned freeze (EXPORTS=). Such inputs carry no freeze
+# date and are refused without it; nothing made from them is citable.
 eval-train-seqlen: ## Eval training: diagnostic, how much of each task's input the default sequence_length truncates
-	$(PY) scripts/eval/train_evaluators.py check-sequence-length
+	$(PY) scripts/eval/train_evaluators.py check-sequence-length $(if $(NONCANONICAL),--allow-noncanonical,)
 
 # TASK is the whole interface on purpose: each task's configuration is pinned in
 # configs/eval/training/<task>.yaml, not passed here, because the three are not
 # interchangeable knobs. THRESHOLD_TYPE overrides that pin for one run.
-eval-train: ## Eval training: train one evaluator -> data/eval/train_outputs/<run_id>/ (TASK=retrieval|grounding|generation; grounding is 2+ hours)
+eval-train: ## Eval training: train one evaluator -> data/eval/train_outputs/<run_id>/ (TASK=retrieval|grounding|generation; grounding is 2+ hours; FOLD=<k> trains the cross-fit run <task>-rep<r>-fold<k>-s<seed>-c<config hash>; REP=<r> the repetition, default 0; SEED= its seed, default the repetition's)
 	@case "$(TASK)" in retrieval|grounding|generation) ;; *) \
-	  echo "usage: make eval-train TASK=retrieval|grounding|generation"; exit 2 ;; esac
-	$(PY) scripts/eval/train_evaluators.py train $(TASK) $(if $(THRESHOLD_TYPE),--threshold-type $(THRESHOLD_TYPE),)
+	  echo "usage: make eval-train TASK=retrieval|grounding|generation [FOLD=<k> [REP=<r>]]"; exit 2 ;; esac
+	$(PY) scripts/eval/train_evaluators.py train $(TASK) $(if $(THRESHOLD_TYPE),--threshold-type $(THRESHOLD_TYPE),) \
+	  $(if $(FOLD),--fold $(FOLD),) $(if $(REP),--rep $(REP),) \
+	  $(if $(SEED),--seed $(SEED),) $(if $(NONCANONICAL),--allow-noncanonical,)
 
 # Not a per-run step: the assignment is built once on the pinned freeze and committed, and
 # every cross-fitted number names it by hash. REPS partitions into K folds (default 3 x 5),
@@ -283,7 +296,8 @@ eval-predict: ## Eval prediction: one evaluator over one population -> data/eval
 	@case "$(POPULATION)" in annotated|corpus|testsplit) ;; *) \
 	  echo "usage: make eval-predict TASK=$(TASK) POPULATION=annotated|corpus, or testsplit with RUN_ID= (internal - staged by eval-model-calibration)"; exit 2 ;; esac
 	$(PY) scripts/eval/predict_evaluators.py predict $(TASK) --population $(POPULATION) \
-	  $(if $(RUN_ID),--evaluator-run-id $(RUN_ID),) $(if $(BATCH_SIZE),--batch-size $(BATCH_SIZE),)
+	  $(if $(RUN_ID),--evaluator-run-id $(RUN_ID),) $(if $(BATCH_SIZE),--batch-size $(BATCH_SIZE),) \
+	  $(if $(NONCANONICAL),--allow-noncanonical,)
 
 eval-score-synthetic: ## Eval prediction: score one predicted population -> synthetic_metric_estimates.<population>.csv (POPULATION=annotated|corpus, default annotated)
 	$(PY) scripts/eval/score_synthetic_predictions.py \
