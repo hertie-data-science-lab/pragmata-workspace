@@ -75,7 +75,10 @@ def file_run(run: SimpleNamespace, results: list[dict], summary: dict) -> Path:
     # tlmtc's shape: the staged columns with the two text columns under their generic
     # names, then one column per label.
     text, text_pair = ec.TEXT_COLUMNS[task]
-    staged = run.frame.drop(columns=["item"]).rename(
+    # The full-record variant's supporting field was shown to the judge but is not a
+    # column of the staged population, so it is not filed as one.
+    shown_only = ["item", *([run.supporting.field] if run.supporting else [])]
+    staged = run.frame.drop(columns=shown_only).rename(
         columns={text: "text", text_pair: "text_pair"}
     )
     predictions = staged.iloc[answered].copy()
@@ -125,6 +128,7 @@ def file_run(run: SimpleNamespace, results: list[dict], summary: dict) -> Path:
             *(document.path for document in guidelines),
             jp.SCAFFOLD,
             *((jp.FEW_SHOT_IDS,) if config.few_shot else ()),
+            *((run.supporting.csv_path,) if run.supporting else ()),
         ],
         task=task,
         population=run.population,
@@ -176,6 +180,17 @@ def file_run(run: SimpleNamespace, results: list[dict], summary: dict) -> Path:
             "ids_sha256": ws.sha256_file(jp.FEW_SHOT_IDS) if config.few_shot else None,
             "items": ["|".join(example["key"]) for example in run.examples],
         },
+        # Full record only: which staged corpus CSV the supporting field was joined from.
+        supporting=(
+            {
+                "field": run.supporting.field,
+                "csv": jp.shown(run.supporting.csv_path),
+                "sha256": run.supporting.sha256,
+                "corpus_sources": run.supporting.corpus_sources,
+            }
+            if run.supporting
+            else None
+        ),
         counts=summary,
         # Which of the cases applied: token_logprobs, token_logprobs_partial,
         # absent_endpoint_returned_no_logprobs, or not_requested.

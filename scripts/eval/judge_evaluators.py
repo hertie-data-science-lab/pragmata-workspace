@@ -53,10 +53,48 @@ import workspace as ws
 # holds finished prediction runs, which this is not yet.
 JUDGE_CACHE = ws.DATA_DIR / "eval-inputs" / "judge"
 
+# Where the full-record variant reads each task's supporting field from: the staged corpus
+# CSV of another task, and its column. See supporting_fields.
+SUPPORTING_SOURCE = {
+    "retrieval": ("generation", "answer"),
+    "grounding": ("generation", "query"),
+    "generation": ("grounding", "context_set"),
+}
+
 # A run stops once this many items in a row have exhausted their retries on the transport:
 # the endpoint is down, and working through the rest would only spend the backoff on each.
 MAX_CONSECUTIVE_TRANSPORT_FAILURES = 10
 PROGRESS_EVERY = 50
+
+
+def supporting_fields(task: str) -> SimpleNamespace:
+    """Each record's supporting field for a task, by record_uuid, for the full-record variant.
+
+    The annotators could open one further field per task - the generated answer beside a
+    chunk, the query beside an answer and its context, the context set beside a query and
+    its answer. The annotation export does not carry them, and neither does a task's own
+    staged CSV. The staged `corpus` population does, one task over: it is built from the
+    curated records, which hold query, answer and context set together, under the
+    `record_uuid` pragmata derives from exactly those contents. So the join needs no
+    staging of its own, and a matching `record_uuid` is itself the evidence that the field
+    belongs to the item. The source CSV goes through the same guard as any staged input.
+    """
+    source_task, column = SUPPORTING_SOURCE[task]
+    csv_path, sidecar = pe.staged_csv(source_task, "corpus")
+    frame = pd.read_csv(
+        csv_path,
+        dtype=str,
+        keep_default_na=False,
+        encoding="utf-8",
+        usecols=["record_uuid", column],
+    )
+    return SimpleNamespace(
+        field=jp.SUPPORTING_FIELD[task],
+        by_record=dict(zip(frame["record_uuid"], frame[column])),
+        csv_path=csv_path,
+        sha256=sidecar["output_sha256"],
+        corpus_sources=sidecar.get("corpus_sources"),
+    )
 
 
 def prepare(
@@ -82,11 +120,18 @@ def prepare(
             f"{jp.shown(csv_path)} has no source_domain column, so the item's programme "
             "area - which the annotators knew - cannot be stated."
         )
-    if config.full_record:
-        raise SystemExit(
-            "the full-record variant needs each item's supporting field, which the staged "
-            "CSVs do not carry and nothing stages yet."
-        )
+    supporting = supporting_fields(task) if config.full_record else None
+    if supporting:
+        absent = ~frame["record_uuid"].isin(supporting.by_record)
+        if absent.any():
+            raise SystemExit(
+                f"full record: {int(absent.sum())} of {len(frame)} {task} item(s) in "
+                f"{jp.shown(csv_path)} have no record in {jp.shown(supporting.csv_path)}, "
+                "so their supporting field is unknown.\n  The judge does not label part "
+                "of a population under a variant's name. Check that the corpus "
+                "population was staged from the curated corpus these items came from."
+            )
+        frame[supporting.field] = frame["record_uuid"].map(supporting.by_record)
 
     ui = jp.ui_catalog()
     scaffold = jp.load_scaffold()
@@ -96,6 +141,14 @@ def prepare(
     examples = []
     if config.few_shot:
         examples = jp.few_shot_examples(task, ec.resolve_exports(exports))
+        for example in examples if supporting else ():
+            record_uuid = example["key"][0]
+            if record_uuid not in supporting.by_record:
+                raise SystemExit(
+                    f"full record: few-shot item {'/'.join(example['key'])} has no "
+                    f"record in {jp.shown(supporting.csv_path)}."
+                )
+            example["row"][supporting.field] = supporting.by_record[record_uuid]
     system = jp.system_prompt(
         task, config, ui, scaffold, guidelines, programmes, examples=examples
     )
@@ -111,7 +164,9 @@ def prepare(
         )
     judged = frame[~frame["item"].isin(shown_as_example)].reset_index(drop=True)
     messages = [
-        jp.render_item(task, row, ui, scaffold, programmes)
+        jp.render_item(
+            task, row, ui, scaffold, programmes, full_record=config.full_record
+        )
         for row in judged.to_dict("records")
     ]
     return SimpleNamespace(
@@ -122,6 +177,7 @@ def prepare(
         prediction_id=f"{jp.judge_id(config)}-{task}-{population}",
         csv_path=csv_path,
         sidecar=sidecar,
+        supporting=supporting,
         frame=judged,
         n_staged=len(frame),
         n_examples_excluded=len(frame) - len(judged),
