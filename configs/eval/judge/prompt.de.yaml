@@ -10,9 +10,10 @@
 # A pin, like configs/eval/training/: the sha256 of this file is recorded in every judge
 # run's provenance, and a change here invalidates comparison with earlier runs.
 #
-# The rule for editing it: mechanics, and facts the annotators already had. No label
-# definitions, clarifications or examples of our own - a judge given a clearer rulebook than
-# the humans had is a different experiment (see docs/synthetic-evaluators.md).
+# The rule for editing it: mechanics and context only. What each label means comes from the
+# task's written specification - the two guideline documents and the UI question wording -
+# and is not restated, extended or exemplified here, so that every label has one definition
+# and the prompt can be rebuilt from its sources (see docs/synthetic-evaluators.md).
 #
 # $placeholders are filled by judge_prompt.py (string.Template).
 
@@ -31,12 +32,13 @@ task_titles:
   grounding: "Grounding"
   generation: "Generation"
 
+# Says what the task is and what follows. No precedence rule between the parts.
 opening: >-
   Du bearbeitest einen Eintrag aus der Annotation des Publikationsbots, Aufgabe
   „$task_title“, und beantwortest dazu die Fragen, die auch den menschlichen
-  Annotator:innen gestellt wurden. Maßgeblich sind in dieser Reihenfolge: die beiden
-  Unterlagen für Annotator:innen, der Wortlaut der Fragen aus der Annotationsoberfläche,
-  der Hintergrund und zuletzt die technischen Hinweise zu Eingabe und Ausgabe.
+  Annotator:innen gestellt wurden. Im Folgenden stehen die Unterlagen der Annotator:innen,
+  die Fragen im Wortlaut der Annotationsoberfläche, Angaben zum Hintergrund sowie Hinweise
+  zu Eingabe und Ausgabe.
 
 documents_intro: >-
   Die Annotator:innen haben die folgenden zwei Unterlagen erhalten. Beide sind hier
@@ -82,19 +84,20 @@ input_supporting: >-
   gekennzeichnet; in der Annotationsoberfläche stand es den Annotator:innen eingeklappt
   unterhalb dieser Felder zur Verfügung.
 
-# One line naming what the documents mention and the judge is not shown. The parts are joined
-# with "; ". `generated_answer` applies to retrieval in the main mode only: the FAQ lets
-# annotators consult the generated answer in difficult cases, and the main mode shows the
-# judge the primary content alone.
+# One line naming what the specification refers to and the judge is not shown. The parts are
+# joined with "; ". `supporting_field` applies to every task outside the full-record mode:
+# the UI offered one further field collapsed beneath the two primary ones, the documents
+# refer to it, and the main mode shows the judge the primary content alone - so the prompt
+# says so, for every task, rather than leaving a reference to something absent.
 not_shown_intro: "Nicht Teil dieser Eingabe sind:"
 not_shown:
   figures: >-
     die Abbildungen der Unterlagen (dort durch eine Bildbeschreibung in eckigen Klammern
     ersetzt)
   meeting: "der in der Einführung angekündigte Einführungstermin"
-  generated_answer: >-
-    die generierte Antwort, die die Annotator:innen laut FAQ in schwierigen Fällen
-    heranziehen konnten
+  supporting_field: >-
+    das Feld „$supporting_field“, das den Annotator:innen in der Annotationsoberfläche
+    eingeklappt unterhalb dieser Felder zur Verfügung stand
 
 output_direct: >-
   Antworte ausschließlich mit einem JSON-Objekt, das genau die folgenden Felder in dieser

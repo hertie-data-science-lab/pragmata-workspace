@@ -90,10 +90,17 @@ def check_configs() -> None:
     assert jp.load_judge_config("open-mid").logprobs is True
     assert jp.load_judge_config("hosted-a").logprobs is False
 
+    # The three key sets partition the config: who may set what is not left to chance.
+    assert set(jp.CONFIG_KEYS) == set(jp.SWITCH_KEYS) | set(jp.JUDGE_FILE_KEYS)
+    assert not set(jp.SWITCH_KEYS) & set(jp.JUDGE_FILE_KEYS)
+    assert set(reference) == set(jp.CONFIG_KEYS) - set(jp.JUDGE_FILE_KEYS[:4])
+
     # A variant changes one thing, for any judge, and the id says which.
     variants = yaml.safe_load(jp.VARIANTS.read_text())
     base = jp.load_judge_config("open-mid")
     for variant, changes in variants.items():
+        floors = changes.get(jp.AT_LEAST, {})
+        assert len(set(changes) - {jp.AT_LEAST}) == 1, f"{variant} changes one switch"
         for name in names:
             config = jp.load_judge_config(name, [variant])
             assert jp.judge_id(config) == f"judge-{name}-{variant}"
@@ -101,7 +108,12 @@ def check_configs() -> None:
             differing = {
                 k for k in jp.CONFIG_KEYS if config.values[k] != plain.values[k]
             }
-            assert differing == set(changes), (name, variant, differing)
+            raised = {k for k, floor in floors.items() if plain.values[k] < floor}
+            assert differing == (set(changes) - {jp.AT_LEAST}) | raised, (
+                name,
+                variant,
+                differing,
+            )
         assert jp.load_judge_config("open-mid", [variant]).sha256 != base.sha256
     both = jp.load_judge_config("hosted-a", ["reasoning", "few-shot"])
     assert both.variants == ["few-shot", "reasoning"], (
@@ -109,6 +121,8 @@ def check_configs() -> None:
     )
     assert jp.judge_id(both) == "judge-hosted-a-few-shot-reasoning"
     assert both.few_shot and both.reasoning and not both.full_record
+    everything = jp.load_judge_config("open-mid", list(variants))
+    assert everything.variants == list(variants), "all variants combine"
 
     def refused(call, needle: str) -> None:
         try:
@@ -121,23 +135,83 @@ def check_configs() -> None:
     refused(lambda: jp.load_judge_config("open-mid", ["fewshot"]), "fewshot")
     refused(lambda: jp.load_judge_config("no-such-judge"), "open-mid")
     with tempfile.TemporaryDirectory() as tmp:
-        typo = Path(tmp) / "typo.yaml"
-        typo.write_text(
-            "model: m\nserving: s\nbase_url_env: A\napi_key_env: B\ntemprature: 0\n"
-        )
-        refused(lambda: jp.load_judge_config(str(typo)), "temprature")
+        endpoint = "model: m\nserving: s\nbase_url_env: A\napi_key_env: B\n"
+
+        def judge_file(name: str, extra: str) -> str:
+            path = Path(tmp) / f"{name}.yaml"
+            path.write_text(endpoint + extra)
+            return str(path)
+
+        def refused_file(extra: str, needle: str) -> None:
+            path = judge_file("refused", extra)
+            refused(lambda: jp.load_judge_config(path), needle)
+
+        refused_file("temprature: 0\n", "temprature")
         short = Path(tmp) / "short.yaml"
         short.write_text("model: m\n")
         refused(lambda: jp.load_judge_config(str(short)), "base_url_env")
-        clash = Path(tmp) / "_variants.yaml"
-        clash.write_text("a: {max_tokens: 1}\nb: {max_tokens: 2}\n")
-        committed, jp.VARIANTS = jp.VARIANTS, clash
+
+        # "Reference" is enforceable: a per-judge file cannot change what the judge is
+        # shown or asked and still be filed under the reference's name.
+        for switch, value in (
+            ("show_constraints", "false"),
+            ("reasoning", "true"),
+            ("few_shot", "true"),
+            ("full_record", "true"),
+        ):
+            refused_file(f"{switch}: {value}\n", "only a named variant")
+        # ... while it may set what is the endpoint's: these all load, as the reference.
+        own = jp.load_judge_config(
+            judge_file(
+                "own",
+                "temperature: null\nseed: null\nmax_tokens: 8192\nlogprobs: false\n"
+                "top_logprobs: null\nconcurrency: 2\nrequest_timeout_s: 60\n"
+                "max_attempts: 2\nextra_body: {reasoning_effort: low}\n",
+            )
+        )
+        assert jp.judge_id(own) == "judge-own-reference"
+
+        # A variant's consequence is a floor: it raises a small budget and never lowers a
+        # judge's own larger one.
+        floor = variants["reasoning"][jp.AT_LEAST]["max_tokens"]
+        assert base.max_tokens < floor
+        assert jp.load_judge_config("open-mid", ["reasoning"]).max_tokens == floor
+        assert own.max_tokens > floor
+        roomy = jp.load_judge_config(judge_file("own", "max_tokens: 8192\n"))
+        assert roomy.max_tokens == 8192
+        assert (
+            jp.load_judge_config(
+                judge_file("own", "max_tokens: 8192\n"), ["reasoning"]
+            ).max_tokens
+            == 8192
+        )
+        unset = judge_file("unset", "max_tokens: null\n")
+        assert jp.load_judge_config(unset, ["reasoning"]).max_tokens is None
+
+        # extra_body cannot replace what the request takes from the config.
+        for key in jp.RESERVED_BODY_KEYS:
+            refused_file(f"extra_body: {{{key}: x}}\n", key)
+
+        # Variants: only switches and floors, and two that disagree do not combine.
+        scratch = Path(tmp) / "_variants.yaml"
+        committed, jp.VARIANTS = jp.VARIANTS, scratch
         try:
-            refused(lambda: jp.load_judge_config("open-mid", ["a", "b"]), "max_tokens")
+            scratch.write_text("a: {reasoning: true}\nb: {reasoning: false}\n")
+            refused(lambda: jp.load_judge_config("open-mid", ["a", "b"]), "reasoning")
+            scratch.write_text("a: {temperature: 1}\n")
+            refused(lambda: jp.load_judge_config("open-mid", ["a"]), "temperature")
+            scratch.write_text("a: {reasoning: true, at_least: {concurrency: 9}}\n")
+            refused(lambda: jp.load_judge_config("open-mid", ["a"]), "concurrency")
+            scratch.write_text(
+                "a: {reasoning: true, at_least: {max_tokens: 300}}\n"
+                "b: {few_shot: true, at_least: {max_tokens: 200}}\n"
+            )
+            assert jp.load_judge_config("open-mid", ["a", "b"]).max_tokens == 300
         finally:
             jp.VARIANTS = committed
     print(
-        "ok  configs: one reference, one file per judge, variants compose and name the id"
+        "ok  configs: one reference, one file per judge, switches only by variant, "
+        "floors, extra_body"
     )
 
 
@@ -191,10 +265,15 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
     def variant(name: str):
         return jp.load_judge_config("open-mid", [name])
 
+    # The opening says what the task is and what follows; it states no precedence. (A
+    # keyword guard on the German wording, no more: it catches the old sentence coming back.)
+    assert "Reihenfolge" not in scaffold["opening"]
+    assert "Maßgeblich" not in scaffold["opening"]
+
     for task in ec.TASKS:
         prompt = build(task, config, ui, scaffold, guidelines, programmes)
 
-        # Authority order: documents, questions, background, mechanics.
+        # Section order: documents, questions, background, mechanics.
         positions = [prompt.index(guidelines[key].text) for key in jp.GUIDELINE_FILES]
         positions += [prompt.index(wording) for _, wording in ui.questions[task]]
         positions += [
@@ -208,14 +287,19 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
                 for _, wording in ui.questions[other]:
                     assert wording not in prompt, f"{task}: carries a {other} question"
 
-        # What the judge is not shown: the generated answer, for retrieval's main mode only.
-        mention = scaffold["not_shown"]["generated_answer"]
-        assert (mention in prompt) == (task == "retrieval"), task
+        # What the judge is not shown is named for EVERY task, in the same form: the field
+        # the UI offered collapsed beneath the two primary ones. Full record shows it.
+        supporting = ui.fields[task][jp.SUPPORTING_FIELD[task]]
+        mention = jp._fill(
+            scaffold["not_shown"]["supporting_field"], supporting_field=supporting
+        )
+        input_section = prompt.split(f"# {scaffold['headings']['input']}")[1]
+        input_section = input_section.split(f"# {scaffold['headings']['output']}")[0]
+        assert mention in input_section, task
         full = build(task, variant("full-record"), ui, scaffold, guidelines, programmes)
         assert mention not in full
         assert (
-            ui.fields[task][jp.SUPPORTING_FIELD[task]]
-            in full.split(f"# {scaffold['headings']['input']}")[1]
+            jp._fill(scaffold["input_supporting"], supporting_field=supporting) in full
         )
 
         # The constraint hints follow the switch, and generation has none to show.
@@ -243,7 +327,8 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
 
         check_nothing_of_our_own(task, prompt, ui, scaffold, guidelines)
     print(
-        "ok  prompt: authority order, not-shown line, constraint and reasoning switches"
+        "ok  prompt: section order, no precedence rule, not-shown line for every task,\n"
+        "    constraint and reasoning switches"
     )
 
 
@@ -262,20 +347,23 @@ def check_nothing_of_our_own(task, prompt, ui, scaffold, guidelines) -> None:
     pieces += list(ui.fields[task].values())
     pieces += list(scaffold["headings"].values())
     pieces += list(scaffold["document_titles"].values())
-    pieces += list(scaffold["not_shown"].values())
     pieces += [scaffold["task_titles"][task], scaffold["context"]]
-    for name in (
-        "opening",
-        "documents_intro",
-        "questions_intro",
-        "constraints_intro",
-        "constraint_line",
-        "input_main",
-        "not_shown_intro",
-        "output_direct",
-    ):
+    sentences = [
+        scaffold[name]
+        for name in (
+            "opening",
+            "documents_intro",
+            "questions_intro",
+            "constraints_intro",
+            "constraint_line",
+            "input_main",
+            "not_shown_intro",
+            "output_direct",
+        )
+    ]
+    for sentence in (*sentences, *scaffold["not_shown"].values()):
         # A scaffold sentence appears with its $placeholders filled, so match its fixed runs.
-        pieces += [run for run in re.split(r"\$\w+", scaffold[name]) if run.strip()]
+        pieces += [run for run in re.split(r"\$\w+", sentence) if run.strip()]
     for piece in sorted(pieces, key=len, reverse=True):
         rest = rest.replace(piece, " ")
     for label in ec.LABELS[task]:

@@ -1,20 +1,22 @@
 """What the LLM judge is told: the judge configs, the prompt, and the few-shot examples.
 
-The judge is a baseline for the fine-tuned evaluators, labelling the same items from the
-guidelines the human annotators were given. That comparison only means what it says if the
-judge's rulebook is the annotators' rulebook, gaps included - so almost nothing in the
-prompt is written here. In order of authority it is assembled from:
+The judge is a quick baseline for the fine-tuned evaluators, labelling the same items. A
+baseline is only useful if it is well specified and can be rebuilt, so the prompt is
+assembled from the task's own written specification rather than written here. In the order
+the judge reads it:
 
 1. the two annotator documents, verbatim and whole (`docs/annotation-guidelines/`);
 2. the question wordings, field labels and answer options of the German annotation UI,
    imported from the annotation-pin pragmata installed in the venv - never transcribed;
 3. one context paragraph stating what the annotators already knew;
-4. mechanics: which fields the item has, the output format, and what the documents mention
-   that the judge is not shown.
+4. mechanics: which fields the item has, the output format, and what the documents refer
+   to that the judge is not shown.
 
 Everything under 3 and 4 is the German scaffold in `configs/eval/judge/prompt.de.yaml`, a
-pin. Nothing here defines, clarifies or exemplifies a label: a judge with a clearer rulebook
-than the humans had is a different experiment. See docs/synthetic-evaluators.md.
+pin. What a label means is taken from 1 and 2 and not restated in the scaffold or in code,
+so each label has one definition and every sentence of a prompt traces to a pinned source.
+The answer's fields are the label identifiers themselves (ec.LABELS), so a reply maps to
+labels without a translation step. See docs/synthetic-evaluators.md.
 
 Import with the same preamble as eval_common.
 """
@@ -61,17 +63,21 @@ SUPPORTING_FIELD = {
 # The free-text field the reasoning variant's answer object starts with.
 REASONING_FIELD = "begruendung"
 
-# Every key a merged judge config must carry, and no other: these files are pins, so a typo
-# has to fail rather than silently fall back to a default nobody chose.
-CONFIG_KEYS = (
-    "model",
-    "serving",
-    "base_url_env",
-    "api_key_env",
+# What decides what the judge is shown and asked. Only a named variant may change one, so
+# that a run filed as `<judge>-reference` is the reference and a run that differs from it
+# says how in its name.
+SWITCH_KEYS = (
     "few_shot",
     "reasoning",
     "full_record",
     "show_constraints",
+)
+# What a per-judge file may set: what names the model and how its endpoint is driven.
+JUDGE_FILE_KEYS = (
+    "model",
+    "serving",
+    "base_url_env",
+    "api_key_env",
     "temperature",
     "seed",
     "max_tokens",
@@ -81,6 +87,25 @@ CONFIG_KEYS = (
     "concurrency",
     "request_timeout_s",
     "max_attempts",
+)
+# Every key a merged judge config must carry, and no other: these files are pins, so a typo
+# has to fail rather than silently fall back to a default nobody chose.
+CONFIG_KEYS = (*JUDGE_FILE_KEYS[:4], *SWITCH_KEYS, *JUDGE_FILE_KEYS[4:])
+# A variant's `at_least` block: values its switch needs as a minimum - room for the
+# reasoning text, say. A floor, never an overwrite: a judge that already has more keeps it.
+AT_LEAST = "at_least"
+FLOOR_KEYS = ("max_tokens",)
+# Request fields the client builds from config keys of their own. `extra_body` may not set
+# them: it would send something other than what the config, and the record of it, says.
+RESERVED_BODY_KEYS = (
+    "model",
+    "messages",
+    "response_format",
+    "logprobs",
+    "top_logprobs",
+    "temperature",
+    "seed",
+    "max_tokens",
 )
 PLACEHOLDER_PREFIX = "PLACEHOLDER"
 
@@ -127,8 +152,13 @@ def load_judge_config(
     `values` (the merged mapping), `sha256` (of that mapping - what a run's behaviour
     depends on) and `files` (each contributing file with its own sha256).
 
-    The merged key set is checked exactly, and no layer may introduce a key the reference
-    does not know. The values are the endpoint's business and are checked only where this
+    Each layer may set only what is its to set. A per-judge file sets endpoint and
+    operation keys (JUDGE_FILE_KEYS) and none of the switches that decide what the judge is
+    shown and asked (SWITCH_KEYS) - otherwise a file could turn the constraint hints off, or
+    reasoning on, and still be filed as `<judge>-reference`. A variant sets switches, and
+    may raise a value its switch needs under `at_least`, as a floor. `extra_body` may not
+    set a request field the config already has a key for. The merged key set is checked
+    exactly; the values are the endpoint's business and are checked only where this
     workspace branches on them.
     """
     path = (
@@ -151,26 +181,53 @@ def load_judge_config(
     applied = [name for name in defined if name in variants]
 
     values = _read_yaml(REFERENCE)
-    layers = [(path, _read_yaml(path))]
-    layers += [(VARIANTS, defined[name]) for name in applied]
+    stray = [k for k in values if k not in CONFIG_KEYS]
+    if stray:
+        raise SystemExit(
+            f"{shown(REFERENCE)} sets unknown judge config key(s): {', '.join(stray)}"
+        )
+
+    own = _read_yaml(path)
+    switches = [k for k in own if k in SWITCH_KEYS]
+    if switches:
+        raise SystemExit(
+            f"{shown(path)} sets {', '.join(switches)}, which decide what the judge is "
+            "shown and asked.\n  A per-judge file names a model and its endpoint; only a "
+            f"named variant ({shown(VARIANTS)}) may change those, so that a run filed as "
+            "`reference` is the reference."
+        )
+    stray = [k for k in own if k not in JUDGE_FILE_KEYS]
+    if stray:
+        raise SystemExit(
+            f"{shown(path)} sets unknown judge config key(s): {', '.join(stray)}"
+        )
+    values.update(own)
+
     set_by: dict[str, str] = {}
-    for position, (source, layer) in enumerate(layers):
-        stray = [k for k in layer if k not in CONFIG_KEYS]
+    floors: dict[str, int] = {}
+    for name in applied:
+        layer = dict(defined[name] or {})
+        at_least = layer.pop(AT_LEAST, None) or {}
+        stray = [k for k in layer if k not in SWITCH_KEYS]
+        stray += [k for k in at_least if k not in FLOOR_KEYS]
         if stray:
             raise SystemExit(
-                f"{shown(source)} sets unknown judge config key(s): {', '.join(stray)}"
+                f"variant {name} in {shown(VARIANTS)} sets {', '.join(stray)}.\n  A "
+                f"variant changes a switch ({', '.join(SWITCH_KEYS)}) and may raise "
+                f"{', '.join(FLOOR_KEYS)} under `{AT_LEAST}`; nothing else."
             )
         for key, value in layer.items():
             # Two variants changing the same thing differently do not compose: the result
             # would depend on which was named last.
-            if position and key in set_by and values[key] != value:
+            if key in set_by and values[key] != value:
                 raise SystemExit(
-                    f"variants {set_by[key]} and {applied[position - 1]} both set {key}, "
-                    "to different values - they cannot be combined."
+                    f"variants {set_by[key]} and {name} both set {key}, to different "
+                    "values - they cannot be combined."
                 )
-            if position:
-                set_by[key] = applied[position - 1]
+            set_by[key] = name
             values[key] = value
+        for key, floor in at_least.items():
+            floors[key] = max(floor, floors.get(key, floor))
     missing = [k for k in CONFIG_KEYS if k not in values]
     if missing:
         raise SystemExit(
@@ -182,6 +239,18 @@ def load_judge_config(
             raise SystemExit(f"{shown(path)}: {key} must be true or false")
     if not isinstance(values["extra_body"], dict):
         raise SystemExit(f"{shown(path)}: extra_body must be a mapping")
+    reserved = [k for k in values["extra_body"] if k in RESERVED_BODY_KEYS]
+    if reserved:
+        raise SystemExit(
+            f"{shown(path)}: extra_body sets {', '.join(reserved)}, which the request "
+            "already carries from the judge config.\n  Set the config key of that name "
+            "instead; extra_body is for arguments the config has no key for."
+        )
+    # Applied last, and only upwards. A key set to null is left out of the request
+    # altogether, which no floor can raise.
+    for key, floor in floors.items():
+        if values[key] is not None:
+            values[key] = max(values[key], floor)
     values = {key: values[key] for key in CONFIG_KEYS}
     return SimpleNamespace(
         name=path.stem,
@@ -421,9 +490,9 @@ def system_prompt(
 ) -> str:
     """The system prompt for one task and variant - identical for every item of a run.
 
-    The sections follow the order of authority the opening line states: documents,
-    questions (and, where configured, the UI's constraint hints), background, mechanics,
-    and last the few-shot examples.
+    The sections come in the order the opening line lists them: documents, questions (and,
+    where configured, the UI's constraint hints), background, mechanics, and last the
+    few-shot examples. The prompt states no precedence between them.
     """
     heading = scaffold["headings"]
     sections = [_fill(scaffold["opening"], task_title=scaffold["task_titles"][task])]
@@ -480,8 +549,13 @@ def system_prompt(
                 supporting_field=fields[SUPPORTING_FIELD[task]],
             )
         )
-    elif task == "retrieval":
-        not_shown.append(scaffold["not_shown"]["generated_answer"])
+    else:
+        not_shown.append(
+            _fill(
+                scaffold["not_shown"]["supporting_field"],
+                supporting_field=fields[SUPPORTING_FIELD[task]],
+            )
+        )
     described.append(f"{scaffold['not_shown_intro']} {'; '.join(not_shown)}.")
     sections.append(f"# {heading['input']}\n\n" + " ".join(described))
 

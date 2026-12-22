@@ -56,16 +56,23 @@ the numbers, and none of that exists anywhere else. So `judge/` is read the way 
 is - values behind reported numbers, not operator knobs:
 
 - `_reference.yaml` is what every judge shares, and a per-judge file may only name its model
-  and endpoint on top. Judges are compared side by side; a setting restated per judge is a
+  and endpoint on top - enforced: a per-judge file that sets one of the switches deciding
+  what the judge is shown and asked (`few_shot`, `reasoning`, `full_record`,
+  `show_constraints`) is refused, so a run filed as `<judge>-reference` is the
+  reference. Judges are compared side by side; a setting restated per judge is a
   setting that can drift between them.
-- A variant changes one thing for any judge and names the output directory, so a variant
-  cannot be run by editing a file in place and filed under the reference's name.
+- A variant changes one switch for any judge and names the output directory, so a variant
+  cannot be run by editing a file in place and filed under the reference's name. A value its
+  switch needs (room for the reasoning text) goes under `at_least` and is a floor: it never
+  lowers what a judge's own file already allows.
 - The merged key set is checked exactly - an unknown key in any layer fails. `extra_body` is
-  the one unvalidated passthrough, merged into the request as is.
+  the one passthrough, merged into the request as is, and may not set a field the request
+  already takes from a config key of its own (`model`, `messages`, `response_format`,
+  `logprobs`, `top_logprobs`, `temperature`, `seed`, `max_tokens`).
 - The files carry environment variable *names* for the endpoint and key, never values.
-- `prompt.de.yaml` holds every sentence of the prompt that is not an annotator document or
-  imported from the annotation UI. Its one rule: mechanics and facts the annotators already
-  had, no label definitions of our own. Its `context` paragraph is a draft pending review.
+- `prompt.de.yaml` holds every sentence of the prompt that is not a guideline document or
+  imported from the annotation UI. Its one rule: mechanics and context only. What a label
+  means comes from those two sources, so the baseline is well specified and can be rebuilt.
 
 What each run actually used - the merged configuration, the model id the endpoint returned,
 and the hash of every file above - is in `predict_provenance.workspace.json` in its

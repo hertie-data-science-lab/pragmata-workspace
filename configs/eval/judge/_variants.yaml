@@ -7,16 +7,21 @@
 # different values are refused. The output directory is named for the judge plus the
 # variants applied, in the order they are listed here, or `reference` when there are none.
 #
-# Pins, like the rest of this directory. A key listed beside the switch itself is a
-# consequence of it, not a second change.
+# A variant may set only the switches that decide what the judge is shown and asked - and
+# is the only place they may be set: a per-judge file that sets one is refused. Under
+# `at_least` it may also name a value its switch needs as a MINIMUM. That is a floor, not
+# an overwrite: a judge whose own file already allows more keeps what it has.
+#
+# Pins, like the rest of this directory.
 
 few-shot:
   few_shot: true
 
 reasoning:
   reasoning: true
-  # Room for the free-text field that precedes the labels.
-  max_tokens: 2048
+  # Room for the free-text field that precedes the answers.
+  at_least:
+    max_tokens: 2048
 
 # Needs the corpus population staged (`make eval-predict-inputs POPULATION=corpus`): each
 # item's supporting field is joined from it by record_uuid.

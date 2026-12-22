@@ -248,17 +248,17 @@ def check_item_calls(tmp: Path, ui) -> None:
         SimpleNamespace(base_url_env=BASE_URL_ENV, api_key_env="X", name="m")
     )
 
-    def ask(model: str, user: str, **overrides):
-        config = jp.load_judge_config(mock_judge(tmp, model, **overrides))
+    def ask(model: str, user: str, variants=()):
+        config = jp.load_judge_config(mock_judge(tmp, model), list(variants))
         schema = jp.response_schema("grounding", ui, reasoning=config.reasoning)
         payload = jc.request_payload(config, "system", user, schema)
         with httpx.Client() as client:
             return jc.judge_item(client, url, headers, config, payload, labels, ui)
 
     for reasoning in (False, True):
-        overrides = {"reasoning": True, "max_tokens": 512} if reasoning else {}
+        variants = ["reasoning"] if reasoning else []
         for user in ("item one", "item two", "item three"):
-            record = ask("mock-logprobs", user, **overrides)
+            record = ask("mock-logprobs", user, variants)
             assert record["status"] == "ok" and record["requests"] == 1
             assert record["model_returned"] == "mock-logprobs-served"
             assert record["logprobs_returned"] is True

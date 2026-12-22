@@ -7,6 +7,10 @@
 # here and a per-judge file carries only what names its model and endpoint. A variant
 # (_variants.yaml) then changes one thing on top, for any judge.
 #
+# Who may set what is enforced: a per-judge file may set the keys under "request" and
+# "operation" below plus its model, serving and env names, and is refused if it sets one of
+# the switches; only a named variant changes those.
+#
 # These are pins, not operator knobs: a judge run records the merged configuration and its
 # hash, and changing a value here invalidates comparison with every earlier run.
 # See docs/synthetic-evaluators.md.
@@ -42,7 +46,9 @@ max_tokens: 128
 # never with a self-reported confidence in its place.
 logprobs: true
 top_logprobs: 20
-# Merged into the request body as is. Endpoint-specific and unvalidated.
+# Merged into the request body as is. Endpoint-specific and unvalidated, except that it may
+# not set a field the request already takes from a key of its own (model, messages,
+# response_format, logprobs, top_logprobs, temperature, seed, max_tokens).
 extra_body: {}
 
 # --- operation ---
