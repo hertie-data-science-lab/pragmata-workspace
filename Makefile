@@ -47,6 +47,7 @@
 #   make eval-train-seqlen                 # diagnostic: sequence-length truncation per task
 #   make eval-train TASK=retrieval         # train one evaluator (grounding is 2+ hours)
 #   make eval-folds                        # the cross-fitting folds -> configs/eval/folds/
+#   make eval-audit-queries                # what can straddle a split or a fold? (counts, stdout)
 # See docs/synthetic-evaluators.md for the per-task config and what was tried and rejected.
 #
 # Eval prediction (applying the trained evaluators: prediction runs on the GPU host in the same
@@ -113,7 +114,7 @@ PIPELINE_ARGS := $(if $(ONLY),--only $(ONLY),) $(if $(FROM),--from $(FROM),) \
         annotation-report-plots \
         eval-deliverables eval-annotation-tables eval-retrieval-manifest \
         eval-score-human eval-catalog \
-        eval-train-inputs eval-train-seqlen eval-train eval-folds \
+        eval-train-inputs eval-train-seqlen eval-train eval-folds eval-audit-queries \
         eval-predict-inputs eval-predict eval-score-synthetic \
         eval-model-metrics eval-model-calibration \
         transfer-push transfer-pull transfer-verify \
@@ -250,6 +251,11 @@ eval-folds: ## Eval training: build the cross-fitting folds, label-blind random 
 	  $(if $(CORPUS_DIR),--corpus-dir $(CORPUS_DIR),) \
 	  $(if $(K),--k $(K),) $(if $(REPS),--repetitions $(REPS),) \
 	  $(if $(SEED),--seed $(SEED),) $(EVAL_ARGS)
+
+eval-audit-queries: ## Eval training: audit, what can straddle a split or a fold - queries with several records, near-duplicate queries, shared grounding text, reused retrieval chunks (counts on stdout only; EXPORTS= CORPUS_DIR= FOLDS= REP=)
+	$(PY) scripts/eval/audit_query_answers.py $(if $(EXPORTS),--exports $(EXPORTS),) \
+	  $(if $(CORPUS_DIR),--corpus-dir $(CORPUS_DIR),) $(if $(FOLDS),--folds $(FOLDS),) \
+	  $(if $(REP),--rep $(REP),)
 
 # --- eval prediction (applying the evaluators; see docs/synthetic-evaluators.md) ---
 #

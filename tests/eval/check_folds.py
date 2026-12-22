@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "eval"))
 sys.path.insert(0, str(ROOT / "scripts" / "lib"))
 
+import audit_query_answers as aq
 import build_folds as bf
 import eval_common as ec
 import train_evaluators as te
@@ -322,6 +323,108 @@ def check_corpus_tracing() -> None:
         traced = bf.corpus_queries(Path(tmp))
     canonical = "Wer?\x00Niemand.\x00Kontext\x00c1|c2"
     assert traced == {hashlib.sha256(canonical.encode()).hexdigest(): "Wer?"}, traced
+
+
+def check_audit(pooled, corpus) -> None:
+    # As generated, no task holds two records of one query: the twice-answered queries
+    # have one record in retrieval and the other in generation and grounding.
+    table = aq.audit(pooled, bf.record_queries(pooled, corpus))
+    totals = table[table["programme"] == "all"].set_index("task")
+    assert (totals["n_queries_multi_record"] == 0).all()
+    assert (totals["n_records_untraced"] == 0).all()
+    parts = table[table["programme"] != "all"].groupby("task")["n_items"].sum()
+    assert parts.to_dict() == totals["n_items"].to_dict()
+
+    # Give two generation queries a second answer each: both are found, with their items.
+    extra = pooled["generation"].drop_duplicates("query").iloc[[0, 5]].copy()
+    extra["record_uuid"] = [_uuid("second answer", i) for i in range(2)]
+    twice = {**pooled, "generation": pd.concat([pooled["generation"], extra])}
+    table = aq.audit(twice, bf.record_queries(twice, corpus))
+    row = table[(table["task"] == "generation") & (table["programme"] == "all")].iloc[0]
+    assert row["n_queries_multi_record"] == 2
+    assert row["n_items_in_multi_record_queries"] == 4
+    assert any("at most 4" in line for line in aq.verdict(table))
+
+    # Without the corpus the untraceable grounding records are counted, not presumed alone.
+    table = aq.audit(pooled, bf.record_queries(pooled))
+    row = table[(table["task"] == "grounding") & (table["programme"] == "all")].iloc[0]
+    assert row["n_records_untraced"] > 0
+    assert row["n_queries"] + row["n_records_untraced"] == row["n_records"]
+    assert any("NOT covered" in line for line in aq.verdict(table))
+
+    # What the key cannot see, counted without it. Three questions: a rewording of the
+    # first, which the key keeps apart, and one about something else.
+    texts = {
+        "a": ec.query_words("Wie hoch ist die Quote der Kommunen im Jahr 2023?"),
+        "b": ec.query_words("Wie hoch ist die Quote der Kommunen im Jahre 2023"),
+        "c": ec.query_words("Welche Massnahmen schlaegt die Studie vor?"),
+    }
+    assert [{a, b} for a, b, _ in aq.similar_pairs(texts, 0.7)] == [{"a", "b"}]
+    assert aq.similar_pairs({"a": texts["a"], "c": texts["c"]}, 0.5) == []
+    same_fold = aq.near_duplicates(texts, {"a": 0, "b": 0, "c": 1}).set_index(
+        "threshold"
+    )
+    assert same_fold.loc[0.8, ["n_pairs", "n_queries"]].tolist() == [1, 2]
+    assert same_fold.loc[0.8, "n_pairs_across_folds"] == 0
+    split = aq.near_duplicates(texts, {"a": 0, "b": 1, "c": 1}).set_index("threshold")
+    assert split.loc[0.8, "n_pairs_across_folds"] == 1
+    assert split.loc[0.8, "n_queries_across_folds"] == 2
+    assert aq.near_duplicates(texts)["n_pairs_across_folds"].isna().all()
+
+    # The export's query text against the corpus': one record reads differently in a way
+    # the key absorbs, one in a way it does not.
+    sample = pooled["generation"].drop_duplicates("record_uuid").iloc[:3]
+    reads = dict(zip(sample["record_uuid"], sample["query"]))
+    first, second, third = reads
+    agreement = bf.query_text_agreement(
+        pooled,
+        {first: reads[first], second: f" {reads[second]} ", third: "Etwas anderes?"},
+    )
+    assert agreement == {
+        "n_records_in_export_and_corpus": 3,
+        "n_records_raw_text_differs": 2,
+        "n_records_query_key_differs": 1,
+    }
+
+    # Grounding records sharing a context set, and retrieval chunks under two queries:
+    # each counted in all, and across folds once the two are dealt apart.
+    grounding = pooled["grounding"].drop_duplicates("record_uuid").iloc[:4].copy()
+    grounding["answer"] = [f"Antwort {i}" for i in range(4)]
+    grounding["context_set"] = ["derselbe Kontext"] * 2 + ["a", "b"]
+    uuids = grounding["record_uuid"].tolist()
+    shared = aq.shared_text({"grounding": grounding}).set_index("column")
+    assert shared.loc["context_set", ["n_records", "n_groups"]].tolist() == [2, 1]
+    assert shared.loc["answer", "n_records"] == 0
+    assert shared["n_records_across_folds"].isna().all()
+    for folds, n_across in (([0, 0, 1, 1], 0), ([0, 1, 1, 1], 2)):
+        shared = aq.shared_text(
+            {"grounding": grounding}, pd.Series(folds, index=uuids)
+        ).set_index("column")
+        assert shared.loc["context_set", "n_records_across_folds"] == n_across
+        assert shared.loc["context_set", "n_groups_across_folds"] == n_across // 2
+
+    retrieval = pooled["retrieval"].drop_duplicates(["record_uuid", "chunk_id"])
+    two = retrieval["record_uuid"].drop_duplicates().iloc[:2].tolist()
+    retrieval = retrieval[retrieval["record_uuid"].isin(two)].copy()
+    retrieval["chunk"] = [f"Abschnitt {i}" for i in range(len(retrieval))]
+    # One chunk of the second record is the first record's first chunk, word for word.
+    retrieval.loc[retrieval.index[-1], "chunk"] = retrieval["chunk"].iloc[0]
+    keys = pd.Series(["key one", "key two"], index=two)
+    reuse = aq.chunk_reuse({"retrieval": retrieval}, keys)
+    assert reuse["n_chunks"] == len(retrieval) - 1
+    assert (
+        reuse["n_chunks_several_queries"] == 1 and reuse["n_items_several_queries"] == 2
+    )
+    assert reuse["n_items_across_folds"] is None
+    apart = aq.chunk_reuse({"retrieval": retrieval}, keys, pd.Series([0, 1], index=two))
+    assert (apart["n_chunks_across_folds"], apart["n_items_across_folds"]) == (1, 2)
+    together = aq.chunk_reuse(
+        {"retrieval": retrieval}, keys, pd.Series([1, 1], index=two)
+    )
+    assert (together["n_chunks_across_folds"], together["n_items_across_folds"]) == (
+        0,
+        0,
+    )
 
 
 def check_determinism(pooled, corpus, result) -> None:
@@ -771,6 +874,7 @@ def check_cli(pooled) -> None:
         assert sidecar["n_records"] == len(folds)
         assert sidecar["query_key_sources"].get("record", 0) > 0  # no corpus was given
         assert sidecar["query_key_version"] == ec.QUERY_KEY_VERSION
+        assert set(sidecar["query_text_agreement"].values()) == {0}  # nor compared
         # Tied to the export by content: the hash of the files it was built from.
         assert sidecar["export_sha256"] == ec.export_sha256(exports)
         assert ec.export_stamp(exports)["freeze_date"] is None
@@ -784,6 +888,54 @@ def check_cli(pooled) -> None:
         for path in (one, ec.sidecar_path(one), outputs[0] / "folds.feasibility.md"):
             text = path.read_text()
             assert "annotator-" not in text and "Frage" not in text, path.name
+
+        # The audit, end to end, counting across that assignment: counts and nothing
+        # else on stdout, for this tree and for no other.
+        audit = str(ROOT / "scripts" / "eval" / "audit_query_answers.py")
+        ran = subprocess.run(
+            [sys.executable, audit, "--exports", str(exports), "--folds", str(one)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert (
+            "Across folds: by repetition 0 of the assignment with sha256 "
+            f"{sidecar['output_sha256'][:12]}" in ran.stdout
+        )
+        other = subprocess.run(
+            [
+                sys.executable,
+                audit,
+                "--exports",
+                str(exports),
+                "--folds",
+                str(one),
+                "--rep",
+                str(R - 1),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"Across folds: by repetition {R - 1} of the assignment" in other.stdout
+        for heading in (
+            "Near-duplicate queries",
+            "Query text, export against corpus",
+            "Grounding records sharing text",
+            "Retrieval chunks, by chunk text",
+        ):
+            assert heading in ran.stdout, heading
+        assert "annotator-" not in ran.stdout and "Frage" not in ran.stdout
+        blank = subprocess.run(
+            [sys.executable, audit, "--exports", str(exports)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "No fold assignment was read" in blank.stdout
 
         # An assignment keyed under another version of the query key is refused, and so
         # is one from before the version was recorded: a fold is looked up by key.
@@ -916,6 +1068,7 @@ def main() -> int:
         ),
         "untraced grounding records": lambda: check_untraced_records(pooled, corpus),
         "tracing a record through the corpus": check_corpus_tracing,
+        "audit of queries with several records": lambda: check_audit(pooled, corpus),
         "determinism under the seed": lambda: check_determinism(pooled, corpus, result),
         "the labels place no query": lambda: check_label_independence(
             pooled, corpus, result

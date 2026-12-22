@@ -624,7 +624,8 @@ def query_words(query: str) -> str:
        word. Everything else - whitespace, punctuation of any kind, quotes, dashes,
        symbols - separates words, and runs of it collapse to one space.
 
-    query_key hashes it with the spaces removed.
+    Used as it is by the near-duplicate audit (audit_query_answers.py), and with the
+    spaces removed by query_key.
     """
     text = query
     while (unescaped := html.unescape(text)) != text:
@@ -654,7 +655,8 @@ def query_key(query: str) -> str:
     questions, never split one, and merging is the safe direction: two questions sharing a
     fold costs nothing, whereas one question straddling two folds is the leak the folds
     exist to prevent. What it cannot see is a rewording - a typo, a dropped word - and
-    for that it is not the check.
+    for that it is not the check: the audit counts near-duplicates across folds by
+    similarity, not by this key.
     """
     return hashlib.sha256(query_words(query).replace(" ", "").encode()).hexdigest()
 
