@@ -602,8 +602,8 @@ def fold_column(rep: int) -> str:
 
 # Bumped whenever query_words or query_key changes what two texts share a key. An
 # assignment records the version it was keyed under and load_folds refuses any other: a
-# fold is looked up by keying a query NOW in an assignment keyed THEN, and across two
-# versions the same question misses.
+# corpus record's fold is found by keying its query NOW and looking that key up in an
+# assignment keyed THEN, and across two versions the same question misses.
 QUERY_KEY_VERSION = 2
 
 _TRANSLITERATED = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue"})
@@ -879,6 +879,18 @@ def fold_run_id(task: str, rep: int, fold: int, seed: int, config_sha256: str) -
     return f"{task}-rep{rep}-fold{fold}-s{seed}-c{config_sha256[:8]}"
 
 
+def share_fold(record: dict) -> int | None:
+    """The fold a prediction directory holds a share of, or None for a whole population.
+
+    Read from what the prediction was made FROM - the fold its staged input was cut for -
+    and not from the population its record names. Before a fold's share of the corpus had
+    a population of its own it was filed as `corpus`, under `<run_id>-corpus`, and such
+    directories exist: a fifth of the corpus that says it is the corpus. Its input still
+    says which fold it was.
+    """
+    return (record.get("input_provenance") or {}).get("fold")
+
+
 def recorded_fold_run_id(record: dict) -> str | None:
     """The id a fold run's own training record says it should have, or None if it cannot.
 
@@ -897,6 +909,73 @@ def recorded_fold_run_id(record: dict) -> str | None:
         )
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def _assignment_fields(folds_path: Path, sidecar: dict, rep: int) -> dict:
+    """What a staged file's sidecar records of the assignment that cut it, and of the
+    repetition of it that did."""
+    shown = folds_path.resolve()
+    shown = shown.relative_to(ws.ROOT) if shown.is_relative_to(ws.ROOT) else shown
+    return {
+        "k": int(sidecar["k"]),
+        "rep": rep,
+        "rep_seed": rep_seed(sidecar, rep),
+        "folds_csv": str(shown),
+        "folds_sha256": sidecar["output_sha256"],
+    }
+
+
+def corpus_fold_resolver(folds_path: Path, rep: int):
+    """The fold of ANY curated record in one repetition of the folds, annotated or not,
+    and the fields naming the assignment.
+
+    The assignment file lists the annotated records. The corpus is a superset, and a
+    cross-fitted corpus prediction needs a fold for all of it, under one rule: an item is
+    predicted by the model that did not train on its query. So, in order:
+
+    1. a record the assignment lists has its fold in this repetition;
+    2. a record it does not list, whose query it does, has that query's fold - another
+       answer to an annotated question, which the models trained on that question must
+       not predict;
+    3. any other record gets a hash of the repetition's seed and its query key, modulo
+       k: on the query, so two unannotated answers to one question share a fold too; by
+       the repetition's seed, so that each repetition deals the unannotated corpus
+       afresh as it deals the annotated queries afresh; and a pure function of the two,
+       so the rule needs no list of the corpus to be reproduced. The seed is the
+       repetition's own, `rep_seeds[r]`, and not the seed of the draw that was kept
+       (`deal_seeds`): a rejected draw moves the annotated queries only, so no label
+       has any part in where a never-annotated record falls.
+
+    Step 1 comes before step 2 only for assignments built without a corpus, whose
+    untraceable grounding records are keyed by record and not by query text.
+
+    Returns ``resolve(record_uuid, query) -> (fold, "assignment" | "hash")`` and the
+    sidecar fields. Those include the freeze of the ASSIGNMENT - the export it was built
+    from, as its own sidecar stamps it - because a corpus share has no export of its own:
+    the annotated items in it are held out by that assignment or not at all, so it is as
+    citable as the assignment is, and is held to the pin through it.
+    """
+    folds, sidecar = load_folds(folds_path, rep)
+    k = int(sidecar["k"])
+    seed = rep_seed(sidecar, rep)
+    by_record = dict(zip(folds["record_uuid"], folds["fold"]))
+    by_query = dict(zip(folds["query_key"], folds["fold"]))
+
+    def resolve(record_uuid: str, query: str) -> tuple[int, str]:
+        key = query_key(query)
+        listed = by_record.get(record_uuid, by_query.get(key))
+        if listed is not None:
+            return int(listed), "assignment"
+        dealt = hashlib.sha256(f"{seed}\t{key}".encode()).hexdigest()
+        return int(dealt, 16) % k, "hash"
+
+    return resolve, {
+        **_assignment_fields(folds_path, sidecar, rep),
+        **{
+            key: sidecar.get(key)
+            for key in ("freeze_date", "canonical_freeze", "exports", "export_sha256")
+        },
+    }
 
 
 def record_folds(
@@ -927,8 +1006,8 @@ def record_folds(
     trained on it knows its repetition's seed without the assignment beside it.
     """
     folds, sidecar = load_folds(folds_path, rep)
-    shown = folds_path.resolve()
-    shown = shown.relative_to(ws.ROOT) if shown.is_relative_to(ws.ROOT) else shown
+    fields = _assignment_fields(folds_path, sidecar, rep)
+    shown = fields["folds_csv"]
     if sidecar.get("export_sha256") != stamp["export_sha256"]:
         raise SystemExit(
             f"{shown} was not built from the export at {exports}:\n"
@@ -947,13 +1026,7 @@ def record_folds(
             f"{len(assigned - in_pool)} assigned record(s) are not in the export.\n"
             "  Rebuild it: `make eval-folds`."
         )
-    return folds.set_index("record_uuid"), {
-        "k": int(sidecar["k"]),
-        "rep": rep,
-        "rep_seed": rep_seed(sidecar, rep),
-        "folds_csv": str(shown),
-        "folds_sha256": sidecar["output_sha256"],
-    }
+    return folds.set_index("record_uuid"), fields
 
 
 def require_current_folds(
@@ -1040,9 +1113,9 @@ def require_fresh_staged_csv(
       directory per population and the directory name alone is not evidence of what is in
       it; training has one pooled CSV per task and no such key.
     - ``check_freeze``. Every training input is pooled from the frozen export, so a moved
-      pin always makes it the previous dataset; on the prediction side only the annotated
-      population is, the corpus population being pinned by the per-source sha256s and the
-      curation-pin comparison in its own sidecar instead.
+      pin always makes it the previous dataset; on the prediction side the annotated
+      population and the fold populations are, the whole corpus being pinned by the
+      per-source sha256s and the curation-pin comparison in its own sidecar instead.
     - ``allow_noncanonical``. A file staged from any tree but the pinned freeze carries no
       freeze date (export_stamp) and is refused here, so that a development tree cannot
       be trained or predicted on by accident. This is the explicit way to do it on
@@ -1399,7 +1472,8 @@ def resolve_evaluator_run(task: str, run_id: str | None = None) -> SimpleNamespa
                 f"evaluator {run_id!r} is fold {run.fold} of a cross-fit (its {TRAIN_RECORD}\n"
                 "  says so): it trained on the other folds' items, so it can stand for no\n"
                 "  population and no report but its own fold. Predict that with\n"
-                f"    make eval-predict TASK={task} POPULATION=fold FOLD={run.fold}"
+                f"    make eval-predict TASK={task} POPULATION=fold FOLD={run.fold}\n"
+                "  or POPULATION=corpus-fold for that fold's share of the corpus."
             )
         return run
 
@@ -1457,6 +1531,6 @@ def resolve_fold_run(task: str, run_id: str) -> SimpleNamespace:
             "whole annotated\n  pool, so every fold holds items it has seen. A fold is "
             "predicted only by the cross-fit\n  run that held it out - leave RUN_ID out "
             "and it is derived:\n"
-            f"    make eval-predict TASK={task} POPULATION=fold FOLD=<k>"
+            f"    make eval-predict TASK={task} POPULATION=<fold|corpus-fold> FOLD=<k>"
         )
     return run

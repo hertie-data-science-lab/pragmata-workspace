@@ -5,8 +5,8 @@
 
 `check_folds.py` shows that the fold pipeline does what it should on generated data. This
 file shows that it does not do what it should not: each check sets up one way of getting a
-model's predictions onto items it trained on, and passes only if the scripts refuse it
-with the message that names the cause. Same
+model's predictions onto items it trained on, or one population filed under another's name,
+and passes only if the scripts refuse it with the message that names the cause. Same
 generated workspace, same stand-in for tlmtc, nothing real read or written.
 
 A guard nobody exercises is indistinguishable from no guard, so each check names the
@@ -20,6 +20,8 @@ not `check_folds.py`, goes red:
 | a fold run is not "the evaluator" in a report | the same, reached through `evaluator_report.py` |
 | a single-model run predicts no fold | `resolve_fold_run` accepts a run whose record has `fold: null` |
 | a run that cannot say is unusable | either resolver treats a missing training record as "not a fold run" |
+| a fold share is not the population | `stage_corpus` records a fold's share as population `corpus` |
+| a share filed as the corpus is still a share | `discover_predictions` goes by the population a record names and not by the fold its input was staged for |
 | a renamed run is not the run | `check_fold_run` does not compare the directory's name with the id its record implies |
 | another seed or configuration is another run | `fold_run_id` leaves the seed, or the configuration hash, out of the id |
 | another assignment's fold is another fold | `check_fold_run` compares the fold index and not the assignment hash |
@@ -29,6 +31,7 @@ not `check_folds.py`, goes red:
 | a held-out file is its training CSV's twin | `_heldout_csv` does not compare the pair's assignment hashes |
 | a development tree is not the freeze | `export_stamp` writes the pinned date for any tree, or `require_fresh_staged_csv` takes a sidecar without `canonical_freeze: true` |
 | a relabelled export is another export | `record_folds` compares record ids and not `export_sha256` |
+| a corpus share carries its assignment's freeze | `staged_csv` leaves `corpus-fold` out of the freeze check |
 | a run trained on another export is another run | `check_fold_run` does not compare the run's `export_sha256` with the staged file's |
 | an assignment keyed another way is unusable | `load_folds` does not compare the assignment's `query_key_version` with the code's |
 """
@@ -49,21 +52,24 @@ import eval_common as ec
 import evaluator_report as er
 import pandas as pd
 import predict_evaluators as pe
+import score_synthetic_predictions as ss
 import train_evaluators as te
 import workspace as ws
 
 FOLDS = (1, 2)  # the folds staged and trained here; enough for every case below
 
 
-def stage(exports: Path, folds_path: Path) -> None:
-    """Everything a cross-fit of two folds needs, and the whole annotated population."""
+def stage(exports: Path, corpus_dir: Path, folds_path: Path) -> None:
+    """Everything a cross-fit of two folds needs, and the two whole populations."""
     for fold in FOLDS:
         assert te.combine_fold(exports, fold, folds_path) == 0
         assert pe.stage_annotated(exports, fold, folds_path) == 0
+        assert pe.stage_corpus(corpus_dir, fold, folds_path) == 0
     assert te.combine_fold(exports, FOLDS[0], folds_path, rep=1) == 0
     assert pe.stage_annotated(exports, FOLDS[0], folds_path, rep=1) == 0
     assert te.combine(exports) == 0
     assert pe.stage_annotated(exports) == 0
+    assert pe.stage_corpus(corpus_dir) == 0
 
 
 def train_runs(calls: dict) -> dict[str, str]:
@@ -99,7 +105,7 @@ def check_latest_is_never_a_fold_run(ctx) -> None:
 
 
 def check_fold_run_stands_for_no_population(ctx) -> None:
-    for population in ("annotated",):
+    for population in ("annotated", "corpus"):
         cf._refuses(
             lambda population=population: pe.predict(
                 "generation",
@@ -131,7 +137,7 @@ def check_fold_run_is_not_the_evaluator_in_a_report(ctx) -> None:
 
 
 def check_single_model_run_predicts_no_fold(ctx) -> None:
-    for population in ("fold",):
+    for population in pe.FOLD_POPULATIONS:
         cf._refuses(
             lambda population=population: pe.predict(
                 "generation",
@@ -163,6 +169,49 @@ def check_run_that_cannot_say_is_unusable(ctx) -> None:
         assert ec.resolve_evaluator_run("generation").run_id == ctx.runs["single"]
     finally:
         shutil.rmtree(mute)
+
+
+def check_fold_share_is_not_the_population(ctx) -> None:
+    share = pe.predict("generation", "corpus-fold", fold=1, use_cpu=True)
+    assert share.name == f"{ctx.runs['fold1']}-corpus-fold"
+    # One fold's fifth of the corpus is on disk and the corpus is not: discovery must find
+    # nothing, and must not accept the share when it is named.
+    cf._refuses(
+        lambda: ss.discover_predictions("corpus", []),
+        "no prediction directory for population 'corpus'",
+    )
+    cf._refuses(
+        lambda: ss.discover_predictions("corpus", [share.name]),
+        "holds population 'corpus-fold'",
+    )
+
+
+def check_share_filed_as_the_corpus_is_still_a_share(ctx) -> None:
+    # The layout before `corpus-fold` existed, as it stands on a box that predicted a
+    # fold then: `<run>-corpus`, population `corpus`, nothing about the predicting run's
+    # fold - and an input that was staged for fold 1.
+    share = ec.PREDICTION_OUTPUTS / f"{ctx.runs['fold1']}-corpus-fold"
+    old = ec.PREDICTION_OUTPUTS / "generation-fold1-corpus"
+    shutil.copytree(share, old)
+    record_path = old / "predict_provenance.workspace.json"
+    record = json.loads(record_path.read_text())
+    assert record["input_provenance"]["fold"] == 1
+    record.pop("evaluator_fold")
+    record.update(
+        population="corpus", prediction_id=old.name, evaluator_run_id="generation-fold1"
+    )
+    record_path.write_text(json.dumps(record))
+    try:
+        cf._refuses(
+            lambda: ss.discover_predictions("corpus", []),
+            "no prediction directory for population 'corpus'",
+        )
+        cf._refuses(
+            lambda: ss.discover_predictions("corpus", [old.name]),
+            "is fold 1's share of 'corpus', not the population",
+        )
+    finally:
+        shutil.rmtree(old)
 
 
 def check_renamed_run_is_not_the_run(ctx) -> None:
@@ -264,6 +313,18 @@ def check_other_repetitions_run_has_seen_the_fold(ctx) -> None:
             ),
             "has seen these items",
         )
+    # The corpus is held to it as well: repetition 0's share of it for fold 1 is not
+    # repetition 1's fold-1 run's to predict.
+    cf._refuses(
+        lambda: pe.predict(
+            "generation",
+            "corpus-fold",
+            fold=1,
+            evaluator_run_id=ctx.runs["rep1_fold1"],
+            use_cpu=True,
+        ),
+        "has seen these items",
+    )
     # A fold population filed under the other repetition's name is refused before any
     # run is looked for.
     moved = pe._population_dir("fold", 1, 2)
@@ -442,6 +503,27 @@ def check_relabelled_export_is_another_export(ctx) -> None:
     )
 
 
+def check_corpus_share_carries_its_assignments_freeze(ctx) -> None:
+    # An assignment built on a development tree, and fold 3's share of the corpus cut by
+    # it. The corpus is the same corpus; the annotated items in the share are held out by
+    # an assignment that is not the pinned freeze's.
+    dev_folds = cf._write_assignment(
+        ctx.base / "folds-dev", _development_tree(ctx), ctx.corpus
+    )
+    assert pe.stage_corpus(ctx.base / "corpus", 3, dev_folds) == 0
+    try:
+        cf._refuses(
+            lambda: pe.staged_csv("generation", "corpus-fold", 3),
+            "which is not the pinned",
+        )
+        _path, sidecar = pe.staged_csv(
+            "generation", "corpus-fold", 3, allow_noncanonical=True
+        )
+        assert sidecar["freeze_date"] is None and sidecar["canonical_freeze"] is False
+    finally:
+        shutil.rmtree(pe._population_dir("corpus-fold", 3))
+
+
 def check_run_trained_on_another_export_is_another_run(ctx) -> None:
     # A re-export with one label changed, and an assignment for it whose bytes are the
     # ones the run was trained under: same records, same folds, another export.
@@ -490,6 +572,9 @@ def check_assignment_keyed_another_way_is_unusable(ctx) -> None:
                 lambda: ec.load_folds(ctx.folds_path),
                 lambda: te.combine_fold(ctx.exports, 1, ctx.folds_path),
                 lambda: pe.stage_annotated(ctx.exports, 1, ctx.folds_path),
+                # The corpus rule is where it bites: an unannotated answer to an
+                # annotated question is found by key, or not at all.
+                lambda: pe.stage_corpus(ctx.base / "corpus", 1, ctx.folds_path),
             ):
                 cf._refuses(call, "was keyed under query key version 1")
     finally:
@@ -504,6 +589,10 @@ CHECKS = {
     ),
     "a single-model run predicts no fold": check_single_model_run_predicts_no_fold,
     "a run that cannot say is unusable": check_run_that_cannot_say_is_unusable,
+    "a fold share is not the population": check_fold_share_is_not_the_population,
+    "a share filed as the corpus is still a share": (
+        check_share_filed_as_the_corpus_is_still_a_share
+    ),
     "a renamed run is not the run": check_renamed_run_is_not_the_run,
     "another seed or configuration is another run": (
         check_other_seed_or_configuration_is_another_run
@@ -521,6 +610,9 @@ CHECKS = {
     ),
     "a development tree is not the freeze": check_development_tree_is_not_the_freeze,
     "a relabelled export is another export": check_relabelled_export_is_another_export,
+    "a corpus share carries its assignment's freeze": (
+        check_corpus_share_carries_its_assignments_freeze
+    ),
     "a run trained on another export is another run": (
         check_run_trained_on_another_export_is_another_run
     ),
@@ -534,7 +626,7 @@ def main() -> int:
     pooled, corpus = cf.synthetic_export()
     with cf.scratch_workspace(pooled, corpus) as (base, exports, folds_path):
         calls = cf.use_stand_in_tlmtc()
-        stage(exports, folds_path)
+        stage(exports, base / "corpus", folds_path)
         ctx = SimpleNamespace(
             calls=calls,
             runs=train_runs(calls),

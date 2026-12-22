@@ -75,6 +75,9 @@ def policy_name(all_panels: bool) -> str:
 def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict]:
     """task -> the prediction directory to score, and the workspace record that describes it.
 
+    Only directories of the population asked for are candidates, and one fold's share is
+    never one, under whatever population it was filed (ec.share_fold).
+
     Prediction directories are named `<evaluator_run_id>-<population>` by
     predict_evaluators.predict, but the name is not parsed to find them: each one carries a
     `predict_provenance.workspace.json` naming its task, population and evaluator, so
@@ -102,7 +105,11 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
         prediction_dir = record_path.parent
         if explicit and prediction_dir.name not in explicit:
             continue
-        if not explicit and record.get("population") != population:
+        if not explicit and (
+            record.get("population") != population
+            # One fold's share, whatever population it was filed as: ec.share_fold.
+            or ec.share_fold(record) is not None
+        ):
             continue
         task = record.get("task")
         if task in candidates:
@@ -144,6 +151,15 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
                 f"{record.get('population')!r}, but --population says {population!r}.\n"
                 "  The output file is named for --population, so scoring them together would "
                 "mislabel the file."
+            )
+        if ec.share_fold(record) is not None:
+            raise SystemExit(
+                f"{prediction_dir.name} is fold {ec.share_fold(record)}'s share of "
+                f"{population!r}, not the population: its input was\n  staged for that "
+                "fold alone. It was filed before a fold's share had a population of its "
+                "own.\n  Predict the fold again (`make eval-predict TASK=<task> "
+                "POPULATION=corpus-fold FOLD=<k>`); one fold's\n  share is never scored "
+                "as the corpus."
             )
         resolved[task] = {"dir": prediction_dir, "record": record}
     if not resolved:

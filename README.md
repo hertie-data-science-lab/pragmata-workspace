@@ -62,7 +62,7 @@ make eval-train-seqlen         # diagnostic: sequence-length truncation per task
 make eval-train                # train one evaluator (TASK= required, FOLD=<k> REP=<r> for a cross-fit run; grounding 2+ hours; GPU host)
 make eval-folds                # build the cross-fitting folds -> configs/eval/folds/  (K= REPS= SEED=)
 make eval-audit-queries        # audit: what can straddle a split or a fold, as counts  (FOLDS= REP=)
-make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus|fold, FOLD=<k> REP=<r>)
+make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus|fold|corpus-fold, FOLD=<k> REP=<r>)
 make eval-predict              # apply one evaluator (TASK= POPULATION= RUN_ID= FOLD= REP= BATCH_SIZE=; GPU host)
 make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION=; CPU box)
 make eval-model-metrics        # evaluator_metrics.csv                        (CPU-only)

@@ -224,11 +224,12 @@ def query_text_agreement(
 ) -> dict[str, int]:
     """Counts: does a record's query read the same in the export and in the corpus?
 
-    The folds mix the two sources: an annotated record is keyed by its EXPORT text where
-    the export has one, and by its corpus text where it does not. That is one question,
-    one fold, only if the two texts of a record give the same key - which `record_uuid`
-    being a content hash over the query suggests and nothing enforces: an export is a
-    round trip through Argilla and a CSV.
+    The folds mix the two sources. An annotated record is keyed by its EXPORT text where
+    the export has one, and by its corpus text where it does not; an unannotated corpus
+    record is then given the fold of whichever annotated query its CORPUS text keys to
+    (ec.corpus_fold_resolver). That is one question, one fold, only if the two texts of a
+    record give the same key - which `record_uuid` being a content hash over the query
+    suggests and nothing enforces: an export is a round trip through Argilla and a CSV.
 
     For the records that have both: how many differ as raw text, and how many differ
     under the key. The first is expected to be small and harmless; the second is a
@@ -726,7 +727,7 @@ def main() -> int:
         print(
             f"WARNING: {agreement['n_records_query_key_differs']} record(s) have a query "
             "that keys differently in the export and in the corpus.\n  Such a question "
-            "can be dealt into two folds, depending on which text a record is keyed by. "
+            "can be dealt into one fold as annotated and hashed into another as corpus. "
             "Run\n  `make eval-audit-queries` and resolve it before training on these "
             "folds.",
             file=sys.stderr,
