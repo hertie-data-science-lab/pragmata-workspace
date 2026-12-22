@@ -34,8 +34,9 @@ show_constraints: true
 # recorded in the run's provenance.
 temperature: 0
 seed: 0
-# Enough for the answer object alone; the reasoning variant raises it.
-max_tokens: 64
+# Room for the answer object alone - about 50 tokens for five labels under one tokeniser,
+# doubled because another may split the field names further. The reasoning variant raises it.
+max_tokens: 128
 # Token logprobs are what P(yes) is computed from. Requested by default; a judge whose
 # endpoint has none turns the request off, and is then filed without a probabilities file -
 # never with a self-reported confidence in its place.

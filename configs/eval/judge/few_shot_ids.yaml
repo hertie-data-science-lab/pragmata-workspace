@@ -6,8 +6,8 @@
 # of the item must have given the same answers, so no consolidation rule is involved. An
 # item named here is never judged, and so never scored.
 #
-# EMPTY UNTIL CHOSEN: the examples are drawn from the development slice's agreed calibration
-# items. A few-shot run refuses to start for a task whose list is empty.
+# EMPTY UNTIL CHOSEN: the examples are drawn by seed from the calibration items every
+# annotator answered alike. A few-shot run refuses to start for a task whose list is empty.
 
 retrieval: []
 # - {record_uuid: "<sha256>", chunk_id: "<doc_id>-c1"}
