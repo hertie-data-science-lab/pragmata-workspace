@@ -23,6 +23,8 @@ reasoning:
   at_least:
     max_tokens: 2048
 
+# Needs the corpus population staged (`make eval-predict-inputs POPULATION=corpus`): each
+# item's supporting field is joined from it by record_uuid.
 full-record:
   full_record: true
 
