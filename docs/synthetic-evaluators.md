@@ -12,6 +12,7 @@ Per-task configuration lives in [`configs/eval/training/`](../configs/eval/train
 | `make eval-predict-inputs POPULATION=<p>` | stages the unlabelled per-task CSVs into `data/eval-inputs/predict/<p>/` | either box, CPU-only |
 | `make eval-predict TASK=<t> POPULATION=<p> RUN_ID=<id>` | applies one evaluator into `data/eval/prediction_outputs/<run_id>-<p>/` | GPU host |
 | `make eval-score-synthetic POPULATION=<p>` | `synthetic_metric_estimates.<p>.csv` | CPU box - it scores through the eval pin, so it needs the workspace venv and `PRAGMATA_EVAL_SRC` |
+| `make eval-dsl PREDICTION_IDS="<dir> ..."` | `dsl_metric_estimates.csv`, `dsl_balance.csv` - the corpus predictions corrected with the human labels | CPU box - eval pin, frozen export and curated corpus |
 | `make eval-model-metrics` | `evaluator_metrics.csv` | either box, CPU-only |
 | `make eval-model-calibration` | `evaluator_calibration.csv` - re-predicts, so it needs a GPU | GPU host |
 
@@ -128,6 +129,7 @@ make eval-model-calibration PY=$PY                     # re-predicts each run's 
 make eval-model-metrics                                # evaluator_metrics.csv
 make eval-score-synthetic POPULATION=annotated
 make eval-score-synthetic POPULATION=corpus
+make eval-dsl PREDICTION_IDS="<retrieval-run>-corpus <grounding-run>-corpus <generation-run>-corpus"
 ```
 
 Only the GPU lines need `PY=`. `RUN_ID` is optional, but treat it as required: omitted, the script resolves the latest evaluator for the task, prints that it did, and records it - right for a scratch run, wrong for a published one, because "latest" is a property of the box rather than of the numbers. Pass it for anything whose output leaves the machine.
@@ -159,6 +161,45 @@ Every column is defined in the [data dictionary](data-dictionary.md). What the n
 - **Retrieval's `n` differs sharply between the two populations.** `--skip-incomplete-panels` drops 283 of 464 panels on `annotated`, exactly as for the human run, because annotation coverage is partial; corpus panels are complete by construction, so a corpus run drops none. The two `n` are not comparable without reading `n_panels_skipped` beside them.
 - **Grounding rows are always `n = 0`.** Its evaluator trains three of five labels ([above](#training)) and pragmata's grounding score schema requires all five, built from the label map at import time, so the narrowing that makes training possible cannot reach it. The scorer checks the header up front and writes explicit `n = 0` rows with `status = evaluator_labels_incomplete`, rather than letting the CLI reject the frame with what reads like a staging bug. Inventing the two missing columns would be fabricating labels. The fix is more negative grounding annotation, not more pipeline.
 
+### The DSL correction
+
+`make eval-dsl` combines the two sources the files above keep apart. The human labels are trustworthy and cover a sample; a surrogate's labels cover the whole curated corpus and are wrong by an unknown amount. Design-based supervised learning (Egami, Hinck, Stewart and Wei, "Using Imperfect Surrogates for Downstream Inference", NeurIPS 2023, arXiv 2306.04746) predicts every record's human value from its automated one and adds back, from the labelled sample, what that prediction gets wrong on average. `dsl_metric_estimates.csv` puts the human-only, automated-only and corrected estimate of every metric side by side, overall and by programme, intent and language.
+
+```bash
+make eval-dsl PREDICTION_IDS="<dir> ..." EXCLUDE=<ids file> FOLDS=<folds csv>
+```
+
+`PREDICTION_IDS` names `corpus` prediction directories; each is corrected separately, so an evaluator and a judge for the same task sit in one file under their own `prediction_id`. Any directory holding a `predictions.csv` and a `predict_provenance.workspace.json` naming its task and population is read alike. `EXCLUDE` is a file of `record_uuid` or `query_id` values, one per line, removed from the population before anything is counted - for example the judge's few-shot examples. They are a fixed, hand-picked removal, not a random one: the estimates then describe the corpus without them. `FOLDS` is a CSV of `record_uuid`, `fold` naming a fold for every predicted record; leave it out and the script draws a seeded partition into five.
+
+**What is computed.** The paper's estimator, for a mean:
+
+1. Every record, labelled or not, is in one of K folds.
+2. For each fold, a model `g` is fitted on the labelled records of the **other** folds, predicting the human value of a metric from the surrogate's output and the programme.
+3. Each record gets the pseudo-outcome `g + (r / pi) * (y - g)`: its prediction, plus - if it is labelled (`r` = 1) - its prediction's error, weighted up by one over the probability `pi` that it was labelled.
+4. The estimate is the mean of the pseudo-outcome; its standard error is the paper's sandwich one, and the interval is normal. A conditional rate is the ratio of two such means.
+
+Two things here are not the paper's, and are named wherever the numbers are:
+
+- **The learner.** The paper's experiments fit `g` with generalised random forests and five folds. Here it is an L2-penalised logistic regression where the human value is 0 or 1, and a ridge regression clipped to the labelled range otherwise, with five folds. The surrogate's output is its automated value of the metric and, for a fine-tuned evaluator's grounding and generation predictions, the probabilities behind the labels the metric reads. The estimator's consistency does not depend on the learner; a poor one costs precision.
+- **The labelling probabilities.** The paper's guarantee is for a `pi` the researcher set. Nobody set one here. The estimates **assume** that labelling was random within programme x task and take `pi` to be the labelled share of the programme. That assumption carries everything; the two checks on it are below.
+
+**What is estimated.** The metric in the population the curated corpus was drawn from - records like these, of which the corpus is one draw - and not the metric over the corpus as a fixed list. The intervals count the luck of which records are in the corpus as well as the luck of which were labelled. Read as statements about the corpus itself they are conservative: in simulation the reported standard error is about 1.4 times the actual spread with four records in ten labelled, and 1.8 times with six in ten. No finite-population correction is applied.
+
+**The correction is only as good as three conditions, none of which the script can verify.**
+
+- **Labelling was random within programme x task.** Two checks, neither a proof. `dsl_balance.csv` compares labelled and unlabelled records on a few quantities fixed before labelling and sets each difference against what random labelling produces by chance (`smd_se`, `p_value`); it can contradict the assumption and cannot confirm it. Read the covariate rows, and the pooled row (`programme` = `all`) before any single programme: an `smd` above 0.1 turns up in half the rows by chance at 70 labelled records, and in most at 5. And for retrieval - where "labelled" means the whole panel was annotated, which may depend on how long the panel is - `dsl_pi_panel_size` is the corrected estimate under a second assumption, random within programme x panel-size half. A gap between it and `dsl` well beyond `dsl_se` says the answer depends on which assumption is made.
+- **Every record's automated value was made without its human label, and made the same way for all.** A fine-tuned evaluator's prediction for a record it was trained on is closer to the human label than its prediction elsewhere. The requirement on the prediction directory handed to `eval-dsl` is this: split **all** corpus records, labelled or not, into folds; for each fold, train on the labelled records of the other folds; predict **every** record of the fold, labelled or not, with that model; and pass that same partition as `FOLDS`, so that `g` is cross-fitted on it too. Out-of-fold predictions for the labelled records and one full model for the rest is not the same thing: the two sets of automated values then come from differently trained models, and what `g` learns on one does not carry over to the other. In simulation, adding the raw automated value's error back under that mix was biased by +0.003 to +0.007 on a rate of 0.27 to 0.37; with the fitted prediction the same simulation shows 0.000 to 0.003, at most 2.4 Monte Carlo standard errors - less, because the surrogate there is weak and the prediction leans on it little, and not nothing. The evaluators trained so far predict the corpus with one model that saw three quarters of the labelled records.
+- **Each programme has enough labelled records.** The estimate stays unbiased with few; its interval does not. In the simulation behind `tests/eval/check_dsl.py`, a nominal 95% interval covers 97% of the time with 60 labelled records in the largest programme and 87% with 8. A metric near 0 or 1 is worse off still: a normal interval for a proportion fails where a few dozen labelled records hold one or two of the rare outcome, or none. Read `n_labelled` per programme before quoting an interval.
+
+**Reading it.**
+
+- **`ess_gain` near 1 is a result, not a fault.** It says the automated labels added nothing to the human ones - what a collapsed classifier gives, or one that varies without tracking the human label: the prediction learns to ignore it. In the checks a surrogate worth nothing reads 0.97 to 1.01, where adding its raw error back would have halved the labelled sample's worth.
+- **`partly_uncorrected` and `uncorrected_no_labels` mean what they say.** A programme with no labelled record cannot be corrected, so its records are left out of the row - out of all three estimates, which always describe the same records - and `n_uncorrected` says how many. A row with no labelled record at all carries the automated estimate and nothing else.
+- **A blank interval is a statement.** It is withheld where every value behind the estimate is the same (all labelled values alike) and, for the human-only and corrected estimates, on a row with fewer than two labelled records. In each case a printed interval would be narrower than the truth, and `ess_gain` is blank with it.
+- **`evaluator_labels_incomplete` is the grounding gap again.** The fine-tuned grounding evaluator predicts three of five labels, so `grounding_presence_rate`, `citation_presence_rate` and `conditional_fabrication_rate` have no automated value to correct. Unlike the scoring path, the other two grounding metrics are estimated.
+
+The estimator is `scripts/eval/dsl_estimator.py`, a file-free module, checked by `tests/eval/check_dsl.py`: by hand, against a unit-at-a-time recomputation that refits `g`, and on simulated populations with a known truth. `tests/eval/check_dsl_adapters.py` checks the script end to end on a generated workspace. Both are plain scripts run with the workspace venv.
+
 ### The evaluator metrics
 
 `evaluator_metrics.csv` describes the **models**, on each run's own held-out test split - 409 / 112 / 183 rows for retrieval / grounding / generation. It reads only what a completed run left on disk, so it needs neither a GPU nor pragmata. Accuracy is not persisted by tlmtc and is derived from the metrics that are; the derivation and the check that keeps it honest are in the [dictionary](data-dictionary.md#evaluator_metricscsv).
@@ -180,4 +221,4 @@ Every column is defined in the [data dictionary](data-dictionary.md). What the n
 
 - The transfer-pull-then-copy step above is manual, for both `predictions/` and `checkpoints/`.
 - Nothing compares the two `synthetic_metric_estimates.*.csv` against `eval_metric_estimates.csv` automatically; that comparison, and the report it goes into, live in the private report repository.
-- Corpus prevalence for grounding is not produced by any route. The scoring path refuses it for the reason above, and computing it directly from `predictions.csv` was deliberately not done: it would produce a number the score CLI would not, from a code path nothing else uses, for three of the five labels the taxonomy asks about.
+- Corpus prevalence for grounding is not produced by the scoring route, which refuses it for the reason above. `eval-dsl` reads `predictions.csv` directly and so does estimate the two grounding metrics whose labels the evaluator predicts - beside a human-label correction, never as a bare automated rate to quote on its own. The other three have no automated value by any route.

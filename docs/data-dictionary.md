@@ -268,6 +268,74 @@ Every one of those is a count of test rows and must come out whole; each is chec
 
 **How to read these numbers** - why `n` is the first column to look at, and what calibration does and does not tell you about the decision threshold - is in [Synthetic evaluators](synthetic-evaluators.md#the-calibration-curve).
 
+## `dsl_metric_estimates.csv`
+
+- **Purpose:** the same curated-corpus metric taxonomy as `eval_metric_estimates.csv`, estimated three ways over the `corpus` population: from the human labels alone, from a surrogate's automated labels alone, and from both together by design-based supervised learning (DSL; Egami, Hinck, Stewart and Wei, NeurIPS 2023). A surrogate is whatever wrote the prediction directory - a fine-tuned evaluator or an LLM judge.
+- **Grain:** one row per prediction x task x metric x subgroup level. The whole-population row has `subgroup` = `level` = `all`.
+
+The unit is the **record** (`record_uuid`) for every metric: one query-response pair for grounding and generation, one query with its panel of retrieved chunks for retrieval. A pair curated into two programmes is one record, counted once, under the programme its prediction names (`source_domain`) - its **stratum**. `pi`, the probability that a record was labelled, is taken to be the labelled share of its stratum, computed after exclusions and recorded per stratum in the `*.provenance.json`. That is an **assumption** - that labelling was random within programme x task - and not a design: nobody set these probabilities.
+
+A record is **labelled** where the export of its own programme supplies a human value for it: for grounding and generation, where it has an item there; for retrieval, where the panel annotated there is the predicted panel, chunk for chunk. Anything less is an unlabelled unit. Two rules follow, each with its count per prediction in the `*.provenance.json`:
+
+- **Responses in another programme's export are not used** (`n_annotated_in_other_programme` records; `n_annotated_only_in_other_programme` of them have no response at home and are unlabelled). "Labelled" has to mean labelled by the process that was random within the stratum, and two programmes' partial panels must not add up to a complete one. `eval_metric_estimates.csv` pools every export, so its labelled counts can be higher.
+- **A retrieval panel is checked against the prediction, not against the export's own `n_retrieved_chunks`** (`n_panels_not_matching_prediction`). That column is -1 on records exported before the metadata backfill, where a partly annotated panel cannot be told from a complete one.
+
+| Column | Definition |
+|---|---|
+| `task`, `metric` | The estimate's identity - the rows of `eval_metric_estimates.csv`. |
+| `subgroup`, `level` | Which part of the population the row describes: `all`/`all`, or one level of `programme`, `intent` or `language`. A record whose metadata is missing has the level `unknown`. |
+| `n_population` | Records the row's three estimates are computed on: those of that part of the population, after exclusions, that sit in a programme with at least one labelled record for the task. Where there are none, all of that part - the row is then `automated_only` alone. |
+| `n_labelled` | Of those, the records with a human value. |
+| `n_uncorrected` | The rest of that part: records in a programme with no labelled record at all for this task. Nothing can correct them, so they are in none of the row's estimates - all three describe the same records. |
+| `human_only` | The human labels alone: the labelled records' mean, each weighted by 1 / `pi` - over a whole population, each programme's labelled mean weighted by the programme's share of the population. The paper's gold-standard-only comparator. |
+| `automated_only` | The mean of the automated value `q` over every record of the row: the metric as the surrogate's own labels give it. The paper's surrogate-only comparator. |
+| `dsl` | The corrected estimate: the mean over every record of the row of the pseudo-outcome `g + (r / pi) * (y - g)`. `y` is the human value, `r` is 1 where the record is labelled, and `g` is a prediction of the human value from the surrogate's output and the programme, made for each record by a model fitted on the labelled records of the **other** folds. For the conditional rate, the ratio of two such means (numerator: cited and fabricated; denominator: cited). |
+| `*_se`, `*_ci_low`, `*_ci_high` | For each of the three: standard error, and the normal interval at `ci_level` - the estimate plus or minus 1.96 standard errors at 0.95. `dsl_se` is the paper's: the root of the summed squared deviations of the pseudo-outcome from `dsl`, over the number of records. `automated_only_se` is the same for `q`. `human_only_se` counts each programme's labelled scatter at the size of its labelled sample and its level at the size of the programme. There is no bootstrap. Blank where every value behind the estimate is the same (thirty labelled values that are all 1: no variation seen is not no uncertainty), and - for `human_only` and `dsl` - on a row with fewer than two labelled records. |
+| `dsl_pi_panel_size`, `dsl_pi_panel_size_se` | Retrieval only, blank elsewhere. `dsl` and `dsl_se` again, with `pi` taken per programme x panel-size half instead of per programme: a second assumption about which panels got finished, beside the first so that the distance between them can be read. A programme is split at its median panel size where both halves then hold at least 10 labelled records, and keeps its one `pi` otherwise - so no cell is empty. The cells and their counts are in the `*.provenance.json`. |
+| `ess_gain` | Variance of `human_only` over that of `dsl`, the squared ratio of the two standard errors: how many times more labelled records the human labels would need, on their own, to be as precise as `dsl`. Blank unless both standard errors are present. |
+| `ci_level` | Confidence level, 0.95. |
+| `source_labels` | Label(s) the metric is computed from, as in `eval_metric_estimates.csv`. |
+| `evaluator_run_id`, `prediction_id`, `population` | The surrogate, as in `synthetic_metric_estimates.csv`. `prediction_id` is the key: `evaluator_run_id` is blank where the prediction's own record names none. `population` is always `corpus`. |
+| `status` | `ok`; `partly_uncorrected` (`n_uncorrected` > 0: the row describes the rest); `uncorrected_no_labels` (`n_labelled` = 0, nothing to correct with: `automated_only` alone, `human_only` and `dsl` blank); `evaluator_labels_incomplete` (the surrogate predicts no label the metric reads: one row, no estimates); `undefined_no_denominator` (a conditional rate whose corrected denominator is not positive). |
+
+**Caveats.**
+
+- **The labelling mechanism is assumed.** The method's guarantee is for labelling probabilities the researcher set. Here they are read off the data under the assumption that labelling was random within programme x task; [`dsl_balance.csv`](#dsl_balancecsv) can contradict that and cannot confirm it. For retrieval, compare `dsl` with `dsl_pi_panel_size`: a gap well beyond `dsl_se` says the estimate depends on which of the two assumptions is made.
+- **What `g` is fitted from.** The record's automated value of the metric; for a fine-tuned evaluator's grounding and generation predictions, also its predicted probabilities of the labels the metric reads; and the programme. The model is an L2-penalised logistic regression where the human value is 0 or 1 and a ridge regression, clipped to the labelled range, otherwise - where the paper's experiments use generalised random forests. Its consistency does not depend on the model; its precision does. Folds, predictors and penalties are in the `*.provenance.json`.
+- **The estimates are about records like these, not about this list of them.** The target is the metric in the population the curated corpus was drawn from, of which the corpus is one draw. The intervals therefore count the luck of which records are in the corpus as well as the luck of which were labelled. For the corpus as a fixed list they are conservative - too wide, the more so the larger the labelled share: by about 40% with four records in ten labelled, and by 80% with six in ten.
+- **Excluded ids are a fixed removal, not a random one.** `--exclude` takes hand-picked records out of the population and out of the labelled sample alike. The estimates then describe the corpus without them, and nothing makes that the same number as for the corpus with them.
+- **`human_only` is not `point` in `eval_metric_estimates.csv`.** That file pools every labelled item with equal weight, so a heavily annotated programme counts for more. Here each programme counts by its share of the corpus. The two also differ in population - this file leaves out the excluded ids, any labelled record the prediction does not cover and any response made outside the record's own programme - and in interval method, normal here against Wilson there.
+- **Estimates and intervals are not clipped to [0, 1].** The correction is an average of terms that can be negative or exceed 1, and a clipped interval would no longer be the one the method gives.
+- **A subgroup's row is the mean of its own records' pseudo-outcomes**, with the `pi` and the `g` of the whole table - neither is recomputed inside the subgroup.
+- Per-record values on both sides come from pragmata's own metric functions at the eval pin; a record's responses are majority-consolidated exactly as for `eval_metric_estimates.csv`.
+
+**What the estimate assumes, and when its interval can be trusted**, is in [Synthetic evaluators](synthetic-evaluators.md#the-dsl-correction).
+
+## `dsl_balance.csv`
+
+- **Purpose:** a check on the assumption `dsl_metric_estimates.csv` rests on - that which records were labelled is random within a programme. Labelled and unlabelled records are compared on quantities fixed before labelling, and each difference is set against what random labelling would produce by chance. It can show that labelling leaned on one of the listed variables; it cannot show that labelling was random.
+- **Grain:** one row per prediction x task x programme x variable, and one pooled row per prediction x task x variable.
+
+| Column | Definition |
+|---|---|
+| `task`, `programme` | The stratum. `programme` = `all` marks the pooled row: the programmes' differences combined with weights `n_labelled` x `n_unlabelled` / N, and standardised by the within-programme spread. |
+| `variable` | What is compared. An automated value is named by its metric (`<metric>[numerator]` and `<metric>[denominator]` for the conditional rate). The covariates are `n_retrieved_chunks` and one indicator per level of `intent` and `language`, written `intent=<level>`. |
+| `variable_kind` | `automated_value` or `covariate`. |
+| `n_labelled`, `n_unlabelled` | Records on each side with a value for the variable. |
+| `mean_labelled`, `mean_unlabelled` | The variable's mean on each side. For an indicator, the share at that level. On the pooled row, the programmes' means under the pooling weights. |
+| `smd` | Standardised mean difference: the gap between the two means over the square root of the average of the two variances. |
+| `smd_se` | The standard error `smd` would have if labelling were random: the gap then has variance S^2 (1 / `n_labelled` + 1 / `n_unlabelled`), S^2 being the variable's variance over the programme. |
+| `p_value` | Two-sided, by normal approximation, for the gap against that variance. Rough below about ten labelled records. |
+| `evaluator_run_id`, `prediction_id`, `population` | As in `dsl_metric_estimates.csv`. Covariate rows repeat across the predictions of a task. |
+| `status` | `ok`; `too_few_units` (fewer than two records on a side); `zero_variance` (neither side varies but the means differ, so no `smd`). |
+
+**Caveats.**
+
+- **`smd` means nothing without `smd_se`.** The usual reading - worry above 0.1 - assumes large groups. With labelling perfectly random, |`smd`| exceeds 0.1 in about half the rows at 70 labelled records and in more than four in five at 5 or fewer. Read `smd` against `smd_se`, or read `p_value`; and with dozens of rows per task, expect one in twenty under 0.05 by chance.
+- **The pooled row is the one with power.** A lean too small to see in any one programme can show there. A programme with a handful of labelled records can show nothing either way.
+- **The `automated_value` rows restate the estimates.** Within a programme, `dsl` - `human_only` equals (1 - `pi`) x the unlabelled-minus-labelled gap in the prediction `g`, which is a function of the automated value. A large `smd` there is the correction at work, or labelling that leaned - the row cannot tell which, so the covariate rows are the ones that test the assumption.
+- **No row tests what was not measured.** Labelling can depend on something absent from the file.
+
 ## Appendix - what breaks if you edit this file (read first)
 >3 points in the pipeline depend on this md by path and by hash:
 >
