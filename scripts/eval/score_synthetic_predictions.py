@@ -20,10 +20,16 @@ Two populations, and the caveat differs:
   metrics in hand: for grounding and generation those are weak enough that the corpus numbers
   are directional at best (see docs/synthetic-evaluators.md).
 
+An LLM judge's output (`judge_evaluators.py`) is filed in the same layout and scored by the
+same path. It is kept apart from the fine-tuned evaluators': `--judge <judge_id>` selects one
+judge's runs and writes `judge_metric_estimates.<population>.<judge_id>.csv`, and without it
+judge runs are never picked up.
+
 Usage:
   scripts/eval/score_synthetic_predictions.py                       # the annotated population
   scripts/eval/score_synthetic_predictions.py --population corpus
   scripts/eval/score_synthetic_predictions.py --prediction-id <dir> # pin them explicitly
+  scripts/eval/score_synthetic_predictions.py --judge judge-open-mid-reference
 """
 
 from __future__ import annotations
@@ -72,7 +78,9 @@ def policy_name(all_panels: bool) -> str:
     return "pred-" + ("allpanels" if all_panels else "complete")
 
 
-def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict]:
+def discover_predictions(
+    population: str, explicit: list[str], judge: str | None = None
+) -> dict[str, dict]:
     """task -> the prediction directory to score, and the workspace record that describes it.
 
     Prediction directories are named `<evaluator_run_id>-<population>` by
@@ -85,6 +93,11 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
     (task, population) is the normal state after a re-train, and picking one silently is how a
     published number ends up describing a model nobody chose - so it names both and asks for
     `--prediction-id`.
+
+    Fine-tuned evaluators and LLM judges are never mixed in one output. A judge's record
+    says `predictor: llm_judge` and names its `judge_id`: without `judge` those directories
+    are passed over, with it only that judge's are considered, and a directory named
+    explicitly must still be on the side of that line the call is on.
     """
     if not ec.PREDICTION_OUTPUTS.is_dir():
         raise SystemExit(
@@ -103,6 +116,8 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
         if explicit and prediction_dir.name not in explicit:
             continue
         if not explicit and record.get("population") != population:
+            continue
+        if not explicit and record.get("judge_id") != judge:
             continue
         task = record.get("task")
         if task in candidates:
@@ -145,11 +160,25 @@ def discover_predictions(population: str, explicit: list[str]) -> dict[str, dict
                 "  The output file is named for --population, so scoring them together would "
                 "mislabel the file."
             )
+        if record.get("judge_id") != judge:
+            raise SystemExit(
+                f"{prediction_dir.name} is "
+                + (
+                    f"judge {record['judge_id']!r}'s output"
+                    if record.get("judge_id")
+                    else "a fine-tuned evaluator's output"
+                )
+                + ", but this run scores "
+                + (f"judge {judge!r}" if judge else "the fine-tuned evaluators")
+                + ".\n  The output file is named for one or the other - pass --judge to "
+                "match the directory."
+            )
         resolved[task] = {"dir": prediction_dir, "record": record}
     if not resolved:
         raise SystemExit(
-            f"no prediction directory for population {population!r} under "
-            f"{ec.PREDICTION_OUTPUTS.relative_to(ws.ROOT)}."
+            f"no prediction directory for population {population!r}"
+            + (f" from judge {judge!r}" if judge else "")
+            + f" under {ec.PREDICTION_OUTPUTS.relative_to(ws.ROOT)}."
         )
     return resolved
 
@@ -219,6 +248,16 @@ def main() -> int:
         ),
     )
     ap.add_argument(
+        "--judge",
+        default=None,
+        metavar="JUDGE_ID",
+        help=(
+            "Score one LLM judge's runs instead of the fine-tuned evaluators', e.g. "
+            "judge-open-mid-reference. Writes judge_metric_estimates.<population>."
+            "<judge_id>.csv."
+        ),
+    )
+    ap.add_argument(
         "--out-dir",
         type=Path,
         default=None,
@@ -255,7 +294,7 @@ def main() -> int:
     ec.require_clean_eval_pin(pin, allow_dirty=args.allow_dirty)
 
     policy = policy_name(args.all_panels)
-    predictions = discover_predictions(args.population, args.prediction_id)
+    predictions = discover_predictions(args.population, args.prediction_id, args.judge)
     rows: list[dict] = []
     inputs: list[Path] = []
     per_task_record: dict[str, dict] = {}
@@ -288,9 +327,10 @@ def main() -> int:
             )
             continue
 
-        # One score dir per (population, policy): it holds one JSON per task, exactly this
-        # loop, and must not collide with the human scorer's own per-policy dirs.
-        score_id = f"synthetic-{args.population}-{policy}"
+        # One score dir per (predictor, population, policy): it holds one JSON per task,
+        # exactly this loop, and must not collide with the human scorer's own per-policy
+        # dirs or with another judge's.
+        score_id = f"{args.judge or 'synthetic'}-{args.population}-{policy}"
         report_path = run_score(pin, prediction_id, task, score_id, args)
         report = json.loads(report_path.read_text())
         # alphas={} deliberately: attach_alpha then fills `source_labels` - which labels the
@@ -305,10 +345,12 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    target = (
-        ws.stage_report_dir("eval", args.out_dir)
-        / f"synthetic_metric_estimates.{args.population}.csv"
+    name = (
+        f"judge_metric_estimates.{args.population}.{args.judge}.csv"
+        if args.judge
+        else f"synthetic_metric_estimates.{args.population}.csv"
     )
+    target = ws.stage_report_dir("eval", args.out_dir) / name
     ws.write_csv(
         target,
         rows,
@@ -328,6 +370,21 @@ def main() -> int:
                     "input_csv": record.get("input_csv"),
                     "input_csv_sha256": record.get("input_csv_sha256"),
                     "input_provenance": record.get("input_provenance"),
+                    # Present for an LLM judge only: what it was configured and told, and
+                    # which probability case applied.
+                    **{
+                        key: record[key]
+                        for key in (
+                            "judge_id",
+                            "judge_config",
+                            "models_returned",
+                            "prompt",
+                            "guidelines",
+                            "few_shot",
+                            "counts",
+                        )
+                        if key in record
+                    },
                 }
                 for task, record in per_task_record.items()
             },

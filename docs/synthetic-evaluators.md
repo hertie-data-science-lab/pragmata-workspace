@@ -11,6 +11,7 @@ Per-task configuration lives in [`configs/eval/training/`](../configs/eval/train
 | `make eval-train TASK=<task>` | trains one evaluator into `data/eval/train_outputs/<run_id>/` | GPU host |
 | `make eval-predict-inputs POPULATION=<p>` | stages the unlabelled per-task CSVs into `data/eval-inputs/predict/<p>/` | either box, CPU-only |
 | `make eval-predict TASK=<t> POPULATION=<p> RUN_ID=<id>` | applies one evaluator into `data/eval/prediction_outputs/<run_id>-<p>/` | GPU host |
+| `make eval-judge TASK=<t> POPULATION=<p> JUDGE=<j>` | labels the same staged items with an LLM judge into `data/eval/prediction_outputs/<judge_id>-<t>-<p>/` - see [The LLM judge](#the-llm-judge) | any box with the workspace venv and a route to the judge's endpoint |
 | `make eval-score-synthetic POPULATION=<p>` | `synthetic_metric_estimates.<p>.csv` | CPU box - it scores through the eval pin, so it needs the workspace venv and `PRAGMATA_EVAL_SRC` |
 | `make eval-model-metrics` | `evaluator_metrics.csv` | either box, CPU-only |
 | `make eval-model-calibration` | `evaluator_calibration.csv` - re-predicts, so it needs a GPU | GPU host |
@@ -176,8 +177,110 @@ Every column is defined in the [data dictionary](data-dictionary.md). What the n
 - **Empty bins are skipped, not written as zeros** - a row of zeros would read as "right 0% of the time here", where an absent row is the absence of evidence it is. So a label whose predictions never leave the bottom bin has exactly one row, which is what majority-class collapse looks like and is itself the finding.
 - **Calibration is a property of the scores, not of the decision.** A well-calibrated model can still have a badly chosen threshold, and vice versa.
 
+## The LLM judge
+
+A quick, well-specified baseline for the fine-tuned evaluators: a general-purpose model labels **the same staged items**, prompted with **the task's own written specification** - the two guideline documents and the question wording of the annotation UI. `judge_evaluators.py` reads the per-task CSVs `eval-predict-inputs` stages - through the same freshness guard `eval-predict` applies - sends one request per label of each item, and files the answers in the layout `eval score --prediction-id` reads, so a judge is scored by the path that scores an evaluator. It lives entirely in this workspace; nothing is added to pragmata.
+
+### Judges and variants
+
+[`configs/eval/judge/`](../configs/eval/judge/) holds pins, like `configs/eval/training/`:
+
+- **`_reference.yaml`** - the configuration every judge shares: zero-shot, primary content only, reasoning off, one label per request, temperature 0, a fixed seed. Several judges are reported side by side, so what must be equal between them is stated once.
+- **one YAML per judge** (`open-mid`, `open-large`, `hosted-a`, `hosted-b`), deep-merged over the reference and carrying only what names the model and its endpoint: the model id, how it is served, and the *names* of the environment variables holding the base URL and API key. The model ids are placeholders until confirmed, and a run refuses to call anything while one is.
+- **`_variants.yaml`** - named variants that each change one thing and apply to any judge: `few-shot`, `reasoning`, `full-record`, `no-constraints`, `joint`. They combine (`VARIANT="few-shot reasoning"`), and two that set the same key differently are refused.
+- **`prompt.de.yaml`** and **`few_shot_ids.yaml`** - the German scaffold and the few-shot examples, below.
+
+A run is identified by its **judge id**, `judge-<name>-<variants>` or `judge-<name>-reference`, which names its output and is what `eval-score-synthetic JUDGE=` takes.
+
+### What the judge is told
+
+A baseline is only useful if it is well specified and can be rebuilt, so the prompt is assembled from the task's written specification and almost none of it is written here. In the order the judge reads it:
+
+1. **The two guideline documents, verbatim and whole** - `docs/annotation-guidelines/intro-2026-05-15.md` and `faq-2026-06-09.md`, read from disk at run time (`GUIDELINES=` names another copy). Both are in every prompt, parts about other tasks included: nothing is selected or cut, so there is no editorial step to reproduce.
+2. **The question wordings, field labels and Ja/Nein options of the German annotation UI**, in UI order, imported from the annotation-pin pragmata installed in the venv (`pragmata.core.annotation.locales`) - not transcribed. Each question is listed with its answer field, which is the label's identifier (`topically_relevant`, `evidence_sufficient`, ...), so a reply maps to labels without a translation step. The script refuses to run if the installed pragmata is not the commit `pyproject.toml` pins, so the training venv's eval-pin wording cannot stand in for it.
+3. **One context paragraph**: what the Publikationsbot is, who uses it, and that each item belongs to a programme area. The programme itself is given with each item, from the staged CSV's `source_domain` and the written-out name in the programme's querygen spec.
+4. **Mechanics**: the item's fields under their UI labels, the JSON answer format, and one line naming what the specification refers to and the judge is not shown - the figures, the introductory meeting, and **for every task, in the same form,** the further field the UI offered collapsed beneath the two primary ones (the generated answer for retrieval, the query for grounding, the context set for generation).
+
+The opening says what the task is and that these materials follow. It states no precedence between them.
+
+Points 3 and 4 are the scaffold in `prompt.de.yaml`. **It carries no label definitions, clarifications or examples of our own**: what a label means comes from points 1 and 2 only, so each label has one definition, and every sentence of a prompt traces to a pinned source - a document with a hash, the UI catalogue of a pinned commit, or the scaffold file. A sharper definition written into the scaffold would be a different, and legitimate, experiment; it would not be this baseline. `tests/eval/check_judge_prompt.py` holds the rule in place structurally: it removes everything the prompt was assembled from and fails if any text is left over.
+
+**One label per request is the reference.** Every request carries the same system prompt, with all of the task's questions listed, and the item; the last line of the request then names the one question to answer, exactly as it is listed, and the answer object has that one field. The reason is the probability, not the answer: when all labels are written in one sequence, each label's P(yes) is conditional on the answers already written before it, which is not the marginal a classifier head produces and the fine-tuned evaluators report. It costs as many requests as the task has labels. Because the question comes last, the requests of one item share everything before it - system prompt and item text - and are sent together, so a server-side prefix cache (vLLM's is on by default) can reuse that prefix rather than recompute it. An item is answered only if every one of its labels was; the answers that did arrive stay cached and a re-run asks only for the rest.
+
+**Joint** (variant `joint`) asks for all of an item's labels in one request and one answer object, in UI order: a fifth to a third of the requests, and probabilities that are conditional on the answers before them. What is filed has the same one-row-per-item layout either way.
+
+**The logical-constraint hints are shown by default** (`show_constraints`, variant `no-constraints`). The annotation-pin pragmata wires a constraints widget into every task's Argilla dataset, with severity `warn` for all four constraints in every `configs/annotation/domains/*.yaml`. It was reactive: an annotator saw a hint - in English - only once their own answers contained the combination it concerns. The prompt says exactly that and quotes the widget's messages, imported from the package. They are part of the task as the UI shipped it; the switch exists to measure what telling the judge all of them up front contributes.
+
+**Few-shot** (variant `few-shot`) prepends the items named in `few_shot_ids.yaml`, rendered exactly as the judged item is, each with the human answers to all of the task's questions as one JSON object. Text and labels come from the export tree, and every annotator of an example must have given the same answers, so no consolidation rule decides what the judge is shown as correct. An example is never judged, and so never scored - which for retrieval makes its panel incomplete, so `--skip-incomplete-panels` drops that query.
+
+**Reasoning** (variant `reasoning`) puts a free-text field first in the answer object - before the single label of each request, or before all of them under `joint` - so the model writes its reasoning before it commits to a label. That is portable across endpoints. A model's *native* thinking mode is a different thing and is set per judge through `extra_body`, because the argument that controls it differs by model.
+
+**Full record** (variant `full-record`) adds each task's supporting field, the one the UI offered collapsed. The staged CSVs do not carry those fields, so the variant refuses to run until they are staged.
+
+### Answers and scores
+
+Each request asks for one JSON object under a schema: the one label asked for (or, under `joint`, every label in UI order), each `"Ja"` or `"Nein"`. A reply that is not exactly that object is asked for again, and after `max_attempts` is recorded as a **failure row** - never repaired, never guessed, never dropped.
+
+A reply with a field given twice is malformed too: two answers to one question, where a JSON parser would quietly keep the last.
+
+**P(yes) is a token probability or it is absent.** With token logprobs requested, the score for a label is `p(yes) / (p(yes) + p(no))` over the alternatives the endpoint returned at the token where that answer begins. An alternative counts for an answer only if it can be the start of exactly that answer - a prefix of `Ja"` or `Nein"`, after the same lead-in the generated token has - so `Ne` and `N` both count for "Nein", `Ja` and `J` both for "Ja", and `Jahr` or `ja` for neither. The alternatives are mutually exclusive next tokens, so each is counted once. Where an endpoint returns no logprobs the run writes predictions only, and the record says which case applied (`token_logprobs`, `token_logprobs_partial`, `absent_endpoint_returned_no_logprobs`, `not_requested`). A confidence the model reports about itself is never substituted: the AUC of a judge without logprobs stays blank.
+
+Three things about that number are deliberate:
+
+- **One-sided is blank, never 1.0 or 0.0.** If only one answer has any mass among the returned alternatives - none were returned, or the other answer fell outside the top-k - the true value is short of the endpoint by an unknown amount, and the cell stays empty. The run counts these (`label_probabilities_unreadable_by_reason`: `one_sided`, `answer_token_mismatch`, `position_not_found`). Blanks are not missing at random - they are the answers the model was surest of - so a blank share that is not small has to be reported beside any AUC computed from the rest.
+- **It is reported as read, and the answer is never derived from it.** The answer is what the model generated. An exact 0.5 stays 0.5: half-precision logits tie exactly on a small share of labels (about 0.8% on the first live run), greedy decoding then generates either answer, and neither contradicts the probability. A P(yes) below 0.5 beside a "Ja" is also possible without any error, because greedy decoding picks the likeliest single *token* and "Nein" may be spread over two. The run therefore counts ties (`n_probability_label_ties`, within 0.001 of 0.5) apart from real disagreements (`n_probability_label_disagreements`, with `max_probability_label_disagreement_margin`); only the second, if far from zero or wide, suggests the answer position is being misread.
+- **The evidence is kept.** For every label the cache holds the alternatives at the answer's token - token, bytes, logprob, and which one was generated - and P(yes) is recomputed from them each time the cache is read. A changed reading rule, or an audit of one number, needs no second call to the model.
+
+### Running it
+
+```bash
+make eval-predict-inputs POPULATION=annotated                             # as for eval-predict
+make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid DRY_RUN=1   # prompts + token totals, calls nothing
+make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid LIMIT=5     # smoke test, files nothing
+make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid             # then grounding, generation
+make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid VARIANT=few-shot
+make eval-score-synthetic POPULATION=annotated JUDGE=judge-open-mid-reference  # judge_metric_estimates.*.csv
+```
+
+It needs the workspace venv and no GPU of its own: a self-hosted judge is served by vLLM on the GPU host and reached over HTTP. The endpoint and key are read from the variables the judge's YAML names (`.env.example` lists them). **A hosted judge sends the staged items to its provider** - the dry run prints the item count, the request count (items times labels in the reference mode) and an approximate token total over all requests first, so the cost and the data leaving the box are both known before the real run.
+
+Requests run with bounded concurrency and retry with backoff. Every finished request - keyed by item and label - is appended to `data/eval-inputs/judge/<judge_id>-<task>-<population>/`, so an interrupted run continues and a re-run asks only for what is missing; failed ones are asked again, and a line cut short by a kill mid-write is dropped with a warning and asked again. That cache records what it was produced under - the configuration, the endpoint's base URL, the prompt, the answer schema, the staged input and the version of the code that locates the answer tokens - and refuses to continue under different ones (`OVERWRITE=1` discards it): the same configuration pointed at another server is another run. A run stops outright on a rejected key or model id, and after ten items in a row that cannot reach the endpoint.
+
+### What a run files
+
+`data/eval/prediction_outputs/<judge_id>-<task>-<population>/` - one directory per task, because pragmata's prediction metadata names a single task:
+
+| File | Holds |
+|---|---|
+| `predictions.csv` | the answered items in tlmtc's shape: the staged columns with `text`/`text_pair`, then one 0/1 column per label |
+| `probabilities.csv` | the same rows and columns, each label column holding P(yes) instead of the answer, or blank where there is none to report - only written where the endpoint returned logprobs |
+| `failures.csv` | one row per item without a complete answer: the staged identity columns (`record_uuid`, for retrieval `chunk_id`, `chunk_rank`, `n_retrieved_chunks`, and `source_domain`), then `error_kind`, `error`, `requests`, `raw` (the reply) - `error` and `raw` naming each label whose request failed. Always written |
+| `pragmata_predict.meta.json` | what `eval score --prediction-id` resolves the run by |
+| `predict_provenance.workspace.json` | the merged judge configuration and its hash, the model id as the endpoint returned it, the hashes of the scaffold, the rendered system prompt, both guideline files, the UI catalogue and the few-shot ids, the staged CSV and its hash, the counts, and the date |
+
+Both CSVs carry each item's keys, so a later comparison can put a judge and an evaluator on the same items: `predictions.csv` and `probabilities.csv` are row-aligned and keyed by `record_uuid` (plus `chunk_id` for retrieval), and `failures.csv` names by the same keys every staged item that is in neither.
+
+Failed items are absent from `predictions.csv` because the score schema admits no blank label. For retrieval that leaves a panel short, and the scorer's own completeness rule then drops the query - read `n_panels_skipped`.
+
+`make eval-score-synthetic JUDGE=<judge_id>` writes `judge_metric_estimates.<population>.<judge_id>.csv`, column for column the evaluators' file. **Grounding scores**: a judge answers all five labels, so the `evaluator_labels_incomplete` path the fine-tuned grounding evaluator takes does not apply. Without `JUDGE=` the target never picks a judge's directory up.
+
+These directories are a deliberate exception to the [ownership rule](report-deliverables.md#where-files-go-dataeval-vs-dataeval-inputs): they sit in pragmata's tree, laid out as its own, precisely so that its scorer reads them, and the workspace record inside says who wrote them.
+
+### What has been verified, and how
+
+`tests/eval/` holds three plain-assert scripts and a local mock server (`check_judge_prompt.py`, `check_judge_client.py`, `check_judge_output.py` - the last scores mock output for all three tasks through the eval pin). The mock derives every answer and its alternatives from the whole prompt, and lays them out to make a wrong reading fail: "Nein" spread over `Ne` and `N` and "Ja" over `Ja` and `J`, an answer generated at under half the mass, exact ties, no alternatives, the other answer outside the top-k, tokens that are neither answer, and four token layouts - two of them the ones the first live vLLM runs showed, including a key split over several tokens.
+
+Two live runs exist, on trial models behind vLLM 0.35.0, both with all labels in one answer (now the `joint` variant): every answer parsed and carried logprobs. One tokenised the answer as `{`, newline, space, ` "`, the key, `":`, ` "`, then `Ja` as one token or `Ne` + `in`; the other as `{`, newline, two spaces, `"`, the key in several tokens, `":`, ` "`, `Ja`. Both offered `Ja`, `J`, `Ne` and `N` as alternatives. Those are the mock's first two layouts. What is still open:
+
+- **The reference mode on a live endpoint.** One label per request has run against the mock only. Whether the server's prefix cache in fact serves the shared prefix shows in its own metrics, not here.
+
+- **Other tokenisers and servers.** The extractor finds each answer in the text the returned tokens spell rather than assuming a tokenisation, but one model's layout is one model's. On any new judge, read the run's counts first: `label_probabilities_unreadable_by_reason` should be near empty, and `n_probability_label_disagreements` near zero with a small margin.
+- **Whether each hosted endpoint accepts the request as sent** - `response_format` with a JSON schema, `seed`, and for a hosted reasoning model an explicit `temperature`.
+- **Token counts and cost.** The dry run's totals use a general-purpose vocabulary, not the judge's own.
+
 ## What is not done
 
 - The transfer-pull-then-copy step above is manual, for both `predictions/` and `checkpoints/`.
+- The LLM judge's committed model ids are placeholders and its few-shot examples are not chosen - see [What has been verified, and how](#what-has-been-verified-and-how).
 - Nothing compares the two `synthetic_metric_estimates.*.csv` against `eval_metric_estimates.csv` automatically; that comparison, and the report it goes into, live in the private report repository.
 - Corpus prevalence for grounding is not produced by any route. The scoring path refuses it for the reason above, and computing it directly from `predictions.csv` was deliberately not done: it would produce a number the score CLI would not, from a code path nothing else uses, for three of the five labels the taxonomy asks about.

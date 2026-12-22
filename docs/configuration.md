@@ -7,6 +7,7 @@ Secrets live in `.env` (gitignored). Copy `.env.example` and fill in. Required k
 - `PUBLIKATIONSBOT_URL` (bot); 
 - `PRAGMATA_EVAL_SRC` (path to the eval-pin `pragmata` checkout); 
 - `EVAL_BLOB_ACCOUNT`, `EVAL_BLOB_CONTAINER`, `EVAL_BLOB_SAS` (eval data transport only - see [Data transport](data-transport.md)). 
+- `JUDGE_<NAME>_BASE_URL`, `JUDGE_<NAME>_API_KEY` (LLM judge endpoints, only for the judges you run - each judge's YAML in `configs/eval/judge/` names its pair; see [Synthetic evaluators](synthetic-evaluators.md#the-llm-judge)).
 
 For Azure, set `OPENAI_API_KEY` to your Azure key and `OPENAI_BASE_URL` to `https://<resource>.openai.azure.com/openai/v1/`.
 

@@ -13,8 +13,13 @@ Which judge, and which variant of it, is committed configuration under
 `configs/eval/judge/`: one YAML per judge over a shared reference, plus named variants.
 Endpoints and keys come from the environment variables the judge's file names.
 
+A completed run is filed as `data/eval/prediction_outputs/<judge_id>-<task>-<population>/`
+in the layout `pragmata eval score --prediction-id` reads (judge_output.py), so
+`score_synthetic_predictions.py --judge <judge_id>` scores it like an evaluator's.
+
 `--dry-run` renders every prompt and prints an item count and an approximate token total
-without calling anything; `--limit N` judges the first N items only, as a smoke test.
+without calling anything; `--limit N` judges the first N items only, as a smoke test, and
+files nothing.
 
 Usage:
   scripts/eval/judge_evaluators.py retrieval --population annotated --judge open-mid --dry-run
@@ -41,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import eval_common as ec
 import judge_client as jc
+import judge_output as jo
 import judge_prompt as jp
 import predict_evaluators as pe
 import workspace as ws
@@ -496,9 +502,21 @@ def main() -> int:
             }
             print(json.dumps(shown, ensure_ascii=False))
         print(
-            f"smoke test only: {summary['n_judged']} of {len(run.frame)} item(s) judged.",
+            f"smoke test only: {summary['n_judged']} of {len(run.frame)} item(s) judged, "
+            "nothing filed.",
             file=sys.stderr,
         )
+        return 0
+
+    final_dir = jo.file_run(run, results, summary)
+    if summary["n_failed"]:
+        print(
+            f"note: {summary['n_failed']} item(s) got no usable answer "
+            f"({summary['failures_by_kind']}). They are listed in failures.csv and absent "
+            "from predictions.csv;\n  re-running asks for them again.",
+            file=sys.stderr,
+        )
+    print(f"SUCCESS: {final_dir}")
     return 0
 
 

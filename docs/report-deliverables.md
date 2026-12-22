@@ -64,6 +64,8 @@ The environment is pinned too: `uv.lock` freezes all 126 packages at the version
 
 Two files this workspace writes *into* that tree are deliberate exceptions, marked by a `.workspace.` infix: `train_provenance.workspace.json` and `predict_provenance.workspace.json`, each inside the run directory it describes. Those directories are what gets pushed off the GPU box, and neither pragmata's nor tlmtc's own sidecars name the workspace commit, the staged input or the freeze behind it.
 
+A third exception is a whole directory: an [LLM judge](synthetic-evaluators.md#the-llm-judge) run is filed under `prediction_outputs/` by this workspace, laid out as pragmata's own prediction runs are, because that is the only place `eval score --prediction-id` looks. Its `predict_provenance.workspace.json` says `predictor: llm_judge`.
+
 ## Refreshing the numbers
 
 The runbook for producing a new set of these CSVs. It moves all three pins and regenerates every deliverable behind them, so it is the procedure for a report refresh rather than for a routine export. Order matters: each `.provenance.json` records the commit it was generated at and the bundle pins them by hash, so code changes and re-runs must not interleave.

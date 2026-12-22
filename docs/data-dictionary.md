@@ -216,6 +216,8 @@ Every column means exactly what it means in [`eval_metric_estimates.csv`](#eval_
 
 **How to read these numbers** - the in-sample `annotated` population, the evaluator-quality caveat on `corpus`, the always-zero grounding rows, and why retrieval's `n` is not comparable across populations - is in [Synthetic evaluators](synthetic-evaluators.md#the-synthetic-estimates).
 
+**The LLM judge's file.** `judge_metric_estimates.<population>.<judge_id>.csv` has exactly these columns, scored the same way from an [LLM judge's](synthetic-evaluators.md#the-llm-judge) predictions (`make eval-score-synthetic JUDGE=<judge_id>`). `evaluator_run_id` holds the judge id (`judge-<name>-<variants>`), and `prediction_id` is `<judge_id>-<task>-<population>`. `evaluator_labels_incomplete` does not occur: a judge answers all of a task's labels, so grounding is scored. An item the judge gave no usable answer for is absent from the scored rows - for retrieval that drops its whole panel, which `n_panels_skipped` counts - and the number of such items is in the run's `predict_provenance.workspace.json`.
+
 ## `evaluator_metrics.csv`
 
 - **Purpose:** how good each synthetic evaluator is, per label. The file to read beside any `synthetic_metric_estimates.*.csv` number.
