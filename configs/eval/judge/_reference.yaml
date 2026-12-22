@@ -1,7 +1,7 @@
 # The reference configuration every LLM judge shares: zero-shot, primary content only,
-# reasoning off. Deep-merged underneath each per-judge YAML by scripts/eval/judge_prompt.py,
-# the way configs/eval/training/_common.yaml sits under each task. Leading underscore keeps
-# this file out of the judge names.
+# reasoning off, one label per request. Deep-merged underneath each per-judge YAML by
+# scripts/eval/judge_prompt.py, the way configs/eval/training/_common.yaml sits under each
+# task. Leading underscore keeps this file out of the judge names.
 #
 # Several judges are run and reported side by side, so what must be equal between them lives
 # here and a per-judge file carries only what names its model and endpoint. A variant
@@ -24,13 +24,20 @@ few_shot: false
 # controlled per endpoint through extra_body.
 reasoning: false
 # full_record: false = the two primary fields only, which is what the fine-tuned evaluators
-# see. true = also each task's supporting field, as the annotators could open it.
+# see. true = also each task's supporting field, the one the annotation UI offered
+# collapsed beneath them.
 full_record: false
-# Whether the prompt lists the logical-constraint hints. True because the annotation UI did
-# show them - as a warning, once an annotator's answers contained the combination
-# (annotation-pin constraints widget, severity `warn` in every
+# Whether the prompt lists the logical-constraint hints. True because they are part of the
+# task as the annotation UI shipped it: a warning shown once a set of answers contained the
+# combination (annotation-pin constraints widget, severity `warn` in every
 # configs/annotation/domains/*.yaml).
 show_constraints: true
+# joint: false = one request per label. The prompt lists all of the task's questions and
+# the request names the one to answer, so each label's P(yes) is not conditioned on the
+# model's other answers - the marginal a classifier head produces. true = one request per
+# item answers every question in one object: fewer requests, and each P(yes) is then
+# conditional on the answers written before it.
+joint: false
 
 # --- request ---
 # Set a key to null to leave it out of the request - some hosted reasoning models reject an
@@ -38,8 +45,9 @@ show_constraints: true
 # recorded in the run's provenance.
 temperature: 0
 seed: 0
-# Room for the answer object alone - about 50 tokens for five labels under one tokeniser,
-# doubled because another may split the field names further. The reasoning variant raises it.
+# Room for the answer object alone. One label is some 15 tokens; the `joint` variant's five
+# labels were 57 on a live run, and another tokeniser may split the keys further. The
+# reasoning variant raises it.
 max_tokens: 128
 # Token logprobs are what P(yes) is computed from. Requested by default; a judge whose
 # endpoint has none turns the request off, and is then filed without a probabilities file -

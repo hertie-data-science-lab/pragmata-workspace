@@ -2,8 +2,11 @@
 """Label a staged population with an LLM judge - the baseline beside the fine-tuned evaluators.
 
 The judge labels the same items the fine-tuned evaluators predict on, from the same staged
-CSVs (`make eval-predict-inputs`), prompted with the guidelines the human annotators were
-given. One request per item returns all of the task's labels. See
+CSVs (`make eval-predict-inputs`), prompted with the task's written specification: the two
+guideline documents and the UI's question wording. One request per label is the reference:
+the prompt lists all of the task's questions and each request answers one, so no label's
+probability is conditioned on the model's other answers. The `joint` variant asks for all
+of them in one request per item. See
 [Synthetic evaluators](../../docs/synthetic-evaluators.md).
 
 Which judge, and which variant of it, is committed configuration under
@@ -70,7 +73,7 @@ PROGRESS_EVERY = 50
 def supporting_fields(task: str) -> SimpleNamespace:
     """Each record's supporting field for a task, by record_uuid, for the full-record variant.
 
-    The annotators could open one further field per task - the generated answer beside a
+    The annotation UI offered one further field per task - the generated answer beside a
     chunk, the query beside an answer and its context, the context set beside a query and
     its answer. The annotation export does not carry them, and neither does a task's own
     staged CSV. The staged `corpus` population does, one task over: it is built from the
@@ -118,7 +121,7 @@ def prepare(
     if "source_domain" not in frame.columns:
         raise SystemExit(
             f"{jp.shown(csv_path)} has no source_domain column, so the item's programme "
-            "area - which the annotators knew - cannot be stated."
+            "area - part of every prompt - cannot be stated."
         )
     supporting = supporting_fields(task) if config.full_record else None
     if supporting:
@@ -152,7 +155,26 @@ def prepare(
     system = jp.system_prompt(
         task, config, ui, scaffold, guidelines, programmes, examples=examples
     )
-    schema = jp.response_schema(task, ui, reasoning=config.reasoning)
+    # What is asked of each item. The reference is one request per label, so that no
+    # label's probability is conditioned on the model's other answers; each such request
+    # is the item followed by the one question to answer (`suffix`). The `joint` variant is
+    # one request for all of the task's labels, with nothing appended.
+    asks = [
+        SimpleNamespace(
+            name=name,
+            labels=labels,
+            suffix=suffix,
+            schema=jp.response_schema(task, ui, reasoning=config.reasoning, only=only),
+        )
+        for name, labels, suffix, only in (
+            [("all", ec.LABELS[task], "", None)]
+            if config.joint
+            else [
+                (label, (label,), jp.render_question(task, label, ui, scaffold), label)
+                for label in ec.LABELS[task]
+            ]
+        )
+    ]
 
     # An item shown to the judge as an example is never judged, and so never scored.
     shown_as_example = {"|".join(example["key"]) for example in examples}
@@ -185,40 +207,118 @@ def prepare(
         guidelines=guidelines,
         examples=examples,
         system=system,
-        schema=schema,
+        asks=asks,
+        system_prompt_sha256=jp.sha256_text(system),
+        # One hash over every answer schema the run's requests use.
+        response_schema_sha256=jp.sha256_text(
+            "\n".join(json.dumps(ask.schema, sort_keys=True) for ask in asks)
+        ),
+        # The item texts. A request's user message is the item plus its ask's suffix.
         messages=messages,
     )
 
 
+def user_message(run: SimpleNamespace, index: int, ask: SimpleNamespace) -> str:
+    """One request's user message: the item, then - for a one-label ask - its question.
+
+    The system prompt and the item text are thereby a common prefix of all of an item's
+    requests, and what differs comes last.
+    """
+    return run.messages[index] + ask.suffix
+
+
 def dry_run(run: SimpleNamespace) -> None:
-    """Print the first item's full prompt (stdout) and the run's totals (stderr)."""
+    """Print the first request's full prompt (stdout) and the run's totals (stderr)."""
     count, how = jc.token_counter()
     system_tokens = count(run.system)
     item_tokens = [count(message) for message in run.messages]
-    prompt_tokens = system_tokens * len(item_tokens) + sum(item_tokens)
+    suffix_tokens = sum(count(ask.suffix) for ask in run.asks if ask.suffix)
+    n_requests = len(item_tokens) * len(run.asks)
+    # Every request carries the system prompt and its item in full. A server-side prefix
+    # cache may spare recomputing them; they are still sent, and counted, each time.
+    prompt_tokens = (
+        system_tokens * n_requests
+        + sum(item_tokens) * len(run.asks)
+        + suffix_tokens * len(item_tokens)
+    )
     if run.messages:
         print("=== SYSTEM ===")
         print(run.system)
-        print("\n=== USER (first item) ===")
-        print(run.messages[0])
+        print("\n=== USER (first request) ===")
+        print(user_message(run, 0, run.asks[0]))
     print(
         f"dry run: {run.prediction_id}\n"
         f"  items to judge:        {len(run.messages)}"
         f" ({run.n_examples_excluded} excluded as few-shot examples)\n"
-        f"  system prompt tokens:  {system_tokens} (sent with every item)\n"
+        f"  requests:              {n_requests} ({len(run.asks)} per item: "
+        f"{'all labels in one' if run.config.joint else 'one per label'})\n"
+        f"  system prompt tokens:  {system_tokens} (sent with every request)\n"
         f"  largest item tokens:   {max(item_tokens, default=0)}\n"
         f"  prompt tokens, total:  {prompt_tokens}\n"
-        f"  completion tokens:     at most {run.config.max_tokens} per item, "
-        f"{(run.config.max_tokens or 0) * len(item_tokens)} in total\n"
+        f"  completion tokens:     at most {run.config.max_tokens} per request, "
+        f"{(run.config.max_tokens or 0) * n_requests} in total\n"
         f"  token counts are approximate ({how}); nothing was sent anywhere.",
         file=sys.stderr,
     )
 
 
+def merge_asks(item: str, records: list[dict], ui: SimpleNamespace) -> dict:
+    """One result per item from the cached record of each of its requests.
+
+    Probabilities are derived here from each record's cached evidence, on every read - so
+    what is filed follows the current reading rule, not whatever stood in the cache.
+
+    An item is answered only if every one of its requests was: a row of predictions needs
+    all of the task's labels, and the requests that did succeed stay cached, so a re-run
+    asks only for the rest.
+    """
+    records = [jc.with_probabilities(record, ui) for record in records]
+    failed = [record for record in records if record["status"] != "ok"]
+    several = len(records) > 1
+    merged: dict = {
+        "item": item,
+        "status": "failed" if failed else "ok",
+        "requests": sum(record["requests"] for record in records),
+        "model_returned": next(
+            (r["model_returned"] for r in records if r.get("model_returned")), None
+        ),
+        "usage": {
+            key: sum((r.get("usage") or {}).get(key, 0) for r in records)
+            for key in ("prompt_tokens", "completion_tokens")
+        },
+    }
+    if failed:
+        # What failed, and what came back instead - each named by its request where an
+        # item has several. The answers its other requests did get are not filed: a row of
+        # predictions needs every label.
+        merged["error_kind"] = failed[0].get("error_kind", "unknown")
+        for key in ("error", "raw"):
+            merged[key] = "; ".join(
+                (f"{record['ask']}: " if several else "") + str(record.get(key) or "")
+                for record in failed
+            )
+        return merged
+    merged["labels"] = {k: v for record in records for k, v in record["labels"].items()}
+    merged["logprobs_returned"] = all(r["logprobs_returned"] for r in records)
+    with_logprobs = [record for record in records if record["logprobs_returned"]]
+    merged["p_yes"] = (
+        {
+            **dict.fromkeys(merged["labels"]),
+            **{k: v for record in with_logprobs for k, v in record["p_yes"].items()},
+        }
+        if with_logprobs
+        else None
+    )
+    merged["p_yes_missing"] = {
+        k: v for record in with_logprobs for k, v in record["p_yes_missing"].items()
+    }
+    return merged
+
+
 def execute(
     run: SimpleNamespace, *, limit: int | None, overwrite: bool
 ) -> list[dict | None]:
-    """Judge every item not already answered in the cache; return one result per item.
+    """Ask every request not already answered in the cache; return one result per item.
 
     Bounded concurrency over one HTTP client. Each result is written to the cache the
     moment it arrives, so an interrupt - or the consecutive-failure stop below - loses only
@@ -232,32 +332,41 @@ def execute(
             f"  Confirm the model and set it in configs/eval/judge/{config.name}.yaml."
         )
     url, headers = jc.endpoint(config)
-    labels = ec.LABELS[run.task]
     cache = jc.ItemCache(
         JUDGE_CACHE / run.prediction_id,
         {
             "prediction_id": run.prediction_id,
             "config_sha256": config.sha256,
-            "system_prompt_sha256": jp.sha256_text(run.system),
-            "response_schema_sha256": jp.sha256_text(
-                json.dumps(run.schema, sort_keys=True)
-            ),
+            # The config names the endpoint only by environment variable, so the same
+            # config can point at two servers; answers from one are not the other's.
+            "endpoint": url,
+            "system_prompt_sha256": run.system_prompt_sha256,
+            "response_schema_sha256": run.response_schema_sha256,
             "input_csv_sha256": run.sidecar["output_sha256"],
+            "extractor_version": jc.EXTRACTOR_VERSION,
         },
         overwrite=overwrite,
     )
 
+    # Item by item, so that the requests of one item - which share everything but their
+    # last line - reach the server together and its prefix cache can serve them.
     items = list(run.frame["item"])[:limit]
-    shas = [jp.sha256_text(message) for message in run.messages[:limit]]
+    requests = {
+        (index, ask.name): (ask, user_message(run, index, ask))
+        for index in range(len(items))
+        for ask in run.asks
+    }
+    shas = {key: jp.sha256_text(user) for key, (_, user) in requests.items()}
     pending = [
-        index
-        for index, (item, sha) in enumerate(zip(items, shas))
-        if cache.answered(item, sha) is None
+        key
+        for key in requests
+        if cache.answered(items[key[0]], key[1], shas[key]) is None
     ]
+    n_requests = len(items) * len(run.asks)
     print(
-        f"judging {run.prediction_id}: {len(items)} item(s), {len(items) - len(pending)} "
-        f"already answered in {jp.shown(cache.directory)}, {len(pending)} to ask "
-        f"(model {config.model}, concurrency {config.concurrency})",
+        f"judging {run.prediction_id}: {len(items)} item(s), {n_requests} request(s), "
+        f"{n_requests - len(pending)} already answered in {jp.shown(cache.directory)}, "
+        f"{len(pending)} to ask (model {config.model}, concurrency {config.concurrency})",
         file=sys.stderr,
     )
 
@@ -273,21 +382,23 @@ def execute(
                 url,
                 headers,
                 config,
-                jc.request_payload(config, run.system, run.messages[index], run.schema),
-                labels,
+                jc.request_payload(
+                    config, run.system, requests[key][1], requests[key][0].schema
+                ),
+                requests[key][0].labels,
                 run.ui,
-            ): index
-            for index in pending
+            ): key
+            for key in pending
         }
         try:
             for done, future in enumerate(as_completed(futures), start=1):
-                index = futures[future]
-                record = cache.add(items[index], shas[index], future.result())
+                key = futures[future]
+                record = cache.add(items[key[0]], key[1], shas[key], future.result())
                 transport = record.get("error_kind") == "transport"
                 consecutive_transport = consecutive_transport + 1 if transport else 0
                 if consecutive_transport >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
                     raise SystemExit(
-                        f"{consecutive_transport} items in a row could not reach the "
+                        f"{consecutive_transport} requests in a row could not reach the "
                         f"endpoint (last: {record.get('error')}).\n"
                         "  Stopping; what was answered is cached, so re-running continues "
                         "from here."
@@ -298,12 +409,15 @@ def execute(
             pool.shutdown(wait=False, cancel_futures=True)
             raise
 
-    results: list[dict | None] = [cache.result(item) for item in items]
+    results: list[dict | None] = [
+        merge_asks(item, [cache.result(item, ask.name) for ask in run.asks], run.ui)
+        for item in items
+    ]
     return results + [None] * (len(run.frame) - len(items))
 
 
 def summarise(run: SimpleNamespace, results: list[dict | None]) -> dict:
-    """Counts of what a run produced, and which of the three probability cases applied."""
+    """Counts of what a run produced, and how its probabilities sit beside its answers."""
     judged = [r for r in results if r is not None]
     answered = [r for r in judged if r["status"] == "ok"]
     failures = Counter(
@@ -318,21 +432,27 @@ def summarise(run: SimpleNamespace, results: list[dict | None]) -> dict:
         probabilities = "token_logprobs_partial"
     else:
         probabilities = "token_logprobs"
-    # At temperature 0 the chosen answer is the likeliest token, so P(yes) and the label
-    # should agree except where one answer's mass is split across several spellings. A count
-    # far from zero says the answer-token position is being misread - the first thing to
-    # look at on a live run.
-    disagreements = sum(
-        1
+
+    # P(yes) beside the answer that was given. The answer is what the model said and is
+    # never re-derived from the probability; this only reports how the two sit together.
+    # A tie (within TIE_MARGIN of 0.5) fits either answer. Beyond that band, a P(yes) on
+    # the other side of 0.5 from the answer is a disagreement - possible without any error,
+    # since greedy decoding picks the likeliest single token and one answer's mass may be
+    # spread over several, but a count far from zero, or a large margin, says the
+    # answer-token position is being misread.
+    compared = [
+        (p_yes, r["labels"][label])
         for r in answered
         for label, p_yes in (r.get("p_yes") or {}).items()
-        if p_yes is not None and (p_yes >= 0.5) != bool(r["labels"][label])
-    )
-    unreadable = sum(
-        1
-        for r in answered
-        for p_yes in (r.get("p_yes") or {}).values()
-        if p_yes is None
+        if p_yes is not None
+    ]
+    margins = [
+        abs(p_yes - 0.5)
+        for p_yes, answer in compared
+        if abs(p_yes - 0.5) > jc.TIE_MARGIN and (p_yes > 0.5) != bool(answer)
+    ]
+    missing = Counter(
+        why for r in answered for why in (r.get("p_yes_missing") or {}).values()
     )
     return {
         "n_staged": run.n_staged,
@@ -341,10 +461,17 @@ def summarise(run: SimpleNamespace, results: list[dict | None]) -> dict:
         "n_answered": len(answered),
         "n_failed": sum(failures.values()),
         "failures_by_kind": dict(failures),
+        "n_requests": sum(r["requests"] for r in judged),
         "probabilities": probabilities,
         "n_answers_with_logprobs": with_logprobs,
-        "n_label_probabilities_unreadable": unreadable,
-        "n_probability_label_disagreements": disagreements,
+        "n_label_probabilities": len(compared),
+        "n_label_probabilities_unreadable": sum(missing.values()),
+        "label_probabilities_unreadable_by_reason": dict(missing),
+        "n_probability_label_ties": sum(
+            1 for p_yes, _ in compared if abs(p_yes - 0.5) <= jc.TIE_MARGIN
+        ),
+        "n_probability_label_disagreements": len(margins),
+        "max_probability_label_disagreement_margin": max(margins, default=None),
         "models_returned": sorted(
             {r["model_returned"] for r in judged if r.get("model_returned")}
         ),
@@ -426,7 +553,8 @@ def main() -> int:
     if args.limit is not None:
         for result in results[: args.limit]:
             shown = {
-                k: result.get(k) for k in ("item", "status", "labels", "p_yes", "error")
+                k: result.get(k)
+                for k in ("item", "status", "labels", "p_yes", "p_yes_missing", "error")
             }
             print(json.dumps(shown, ensure_ascii=False))
         print(

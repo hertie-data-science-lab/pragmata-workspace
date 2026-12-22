@@ -5,10 +5,10 @@ baseline is only useful if it is well specified and can be rebuilt, so the promp
 assembled from the task's own written specification rather than written here. In the order
 the judge reads it:
 
-1. the two annotator documents, verbatim and whole (`docs/annotation-guidelines/`);
+1. the two guideline documents, verbatim and whole (`docs/annotation-guidelines/`);
 2. the question wordings, field labels and answer options of the German annotation UI,
    imported from the annotation-pin pragmata installed in the venv - never transcribed;
-3. one context paragraph stating what the annotators already knew;
+3. one context paragraph: what the system is, who uses it, the item's programme area;
 4. mechanics: which fields the item has, the output format, and what the documents refer
    to that the judge is not shown.
 
@@ -46,7 +46,7 @@ VARIANTS = JUDGE_CONFIGS / "_variants.yaml"
 SCAFFOLD = JUDGE_CONFIGS / "prompt.de.yaml"
 FEW_SHOT_IDS = JUDGE_CONFIGS / "few_shot_ids.yaml"
 
-# The transcriptions of the two documents the annotators were handed, keyed as the scaffold's
+# The transcriptions of the two guideline documents of the annotation, keyed as the scaffold's
 # `document_titles` are. Read whole and passed through untouched.
 GUIDELINES_DIR = ws.ROOT / "docs" / "annotation-guidelines"
 GUIDELINE_FILES = {"intro": "intro-2026-05-15.md", "faq": "faq-2026-06-09.md"}
@@ -71,6 +71,7 @@ SWITCH_KEYS = (
     "reasoning",
     "full_record",
     "show_constraints",
+    "joint",
 )
 # What a per-judge file may set: what names the model and how its endpoint is driven.
 JUDGE_FILE_KEYS = (
@@ -142,7 +143,8 @@ def load_judge_config(
     """One judge's configuration: the shared reference, its own file, then the variants.
 
     Several judges are reported side by side, so they share one reference configuration
-    (`_reference.yaml`: zero-shot, primary content only, reasoning off) and a per-judge file
+    (`_reference.yaml`: zero-shot, primary content only, reasoning off, one label per
+    request) and a per-judge file
     adds only what names the model and its endpoint. A variant (`_variants.yaml`) then
     changes one thing on top and applies to any judge. `judge` is a name under
     configs/eval/judge/ or a path to a YAML file.
@@ -234,7 +236,14 @@ def load_judge_config(
             f"{shown(path)} over {shown(REFERENCE)} leaves judge config key(s) unset: "
             f"{', '.join(missing)}"
         )
-    for key in ("few_shot", "reasoning", "full_record", "show_constraints", "logprobs"):
+    for key in (
+        "few_shot",
+        "reasoning",
+        "full_record",
+        "show_constraints",
+        "joint",
+        "logprobs",
+    ):
         if not isinstance(values[key], bool):
             raise SystemExit(f"{shown(path)}: {key} must be true or false")
     if not isinstance(values["extra_body"], dict):
@@ -392,7 +401,7 @@ def ui_catalog() -> SimpleNamespace:
 
 
 def programme_names() -> dict[str, str]:
-    """Programme slug -> the name the annotators knew it by, from the querygen specs.
+    """Programme slug -> its written-out name, from the querygen specs.
 
     The staged CSVs carry the slug (`source_domain`); the specs carry the written-out name,
     which is also what each programme's Argilla workspaces were named after.
@@ -451,6 +460,26 @@ def render_item(
     return "\n\n".join(parts)
 
 
+def question_lines(task: str, ui: SimpleNamespace) -> dict[str, str]:
+    """Each label's question as the prompt lists it: number, UI wording, answer field."""
+    return {
+        label: f"{number}. {wording} [{label}]"
+        for number, (label, wording) in enumerate(ui.questions[task], start=1)
+    }
+
+
+def render_question(task: str, label: str, ui: SimpleNamespace, scaffold: dict) -> str:
+    """What follows an item in a one-label request: the question to answer.
+
+    The question's line exactly as the system prompt lists it. It comes after the item, as
+    the last thing in the request, because it is the only part that differs between the
+    requests of one item.
+    """
+    return "\n\n" + _fill(
+        scaffold["item_question"], question=question_lines(task, ui)[label]
+    )
+
+
 def render_answers(task: str, labels: dict[str, int], ui: SimpleNamespace) -> str:
     """A set of answers in the judge's own output format (without the reasoning field)."""
     return json.dumps(
@@ -459,17 +488,21 @@ def render_answers(task: str, labels: dict[str, int], ui: SimpleNamespace) -> st
     )
 
 
-def response_schema(task: str, ui: SimpleNamespace, *, reasoning: bool) -> dict:
+def response_schema(
+    task: str, ui: SimpleNamespace, *, reasoning: bool, only: str | None = None
+) -> dict:
     """The JSON schema of the judge's answer: one Ja/Nein per label, in UI order.
 
     The reasoning variant puts a free-text field FIRST, so that under structured output the
-    model writes its reasoning before it commits to any label.
+    model writes its reasoning before it commits to any label. `only` names the one label a
+    request asks for; None is the `joint` variant's object of all of them.
     """
     properties: dict[str, dict] = {}
     if reasoning:
         properties[REASONING_FIELD] = {"type": "string"}
     for label in ec.LABELS[task]:
-        properties[label] = {"type": "string", "enum": [ui.yes, ui.no]}
+        if only in (None, label):
+            properties[label] = {"type": "string", "enum": [ui.yes, ui.no]}
     return {
         "type": "object",
         "properties": properties,
@@ -488,11 +521,16 @@ def system_prompt(
     *,
     examples: list[dict] | None = None,
 ) -> str:
-    """The system prompt for one task and variant - identical for every item of a run.
+    """The system prompt for one task and variant - identical for every request of a run.
 
     The sections come in the order the opening line lists them: documents, questions (and,
     where configured, the UI's constraint hints), background, mechanics, and last the
     few-shot examples. The prompt states no precedence between them.
+
+    Every question of the task is listed whichever way the answers are asked for. In the
+    reference mode a request answers one of them, and which one is not said here but at
+    the end of the item (render_question) - so this text, and the item's, are a common
+    prefix of all of an item's requests, which a server's prefix cache can reuse.
     """
     heading = scaffold["headings"]
     sections = [_fill(scaffold["opening"], task_title=scaffold["task_titles"][task])]
@@ -506,15 +544,11 @@ def system_prompt(
     sections.append("\n\n".join(documents))
 
     titles = dict(ui.questions[task])
-    questions = [
-        f"{number}. {wording} [{label}]"
-        for number, (label, wording) in enumerate(ui.questions[task], start=1)
-    ]
     sections.append(
         f"# {heading['questions']}\n\n"
         + _fill(scaffold["questions_intro"], yes=ui.yes, no=ui.no)
         + "\n\n"
-        + "\n".join(questions)
+        + "\n".join(question_lines(task, ui).values())
     )
 
     if config.show_constraints and ui.constraints[task]:
@@ -560,8 +594,14 @@ def system_prompt(
     sections.append(f"# {heading['input']}\n\n" + " ".join(described))
 
     label_fields = ", ".join(f'"{label}"' for label in ec.LABELS[task])
+    how = {
+        (True, False): "output_direct",
+        (True, True): "output_reasoning",
+        (False, False): "output_single",
+        (False, True): "output_single_reasoning",
+    }[(config.joint, config.reasoning)]
     output = _fill(
-        scaffold["output_reasoning" if config.reasoning else "output_direct"],
+        scaffold[how],
         label_fields=label_fields,
         reasoning_field=REASONING_FIELD,
         yes=ui.yes,

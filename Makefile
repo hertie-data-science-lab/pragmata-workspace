@@ -57,8 +57,8 @@
 #   make eval-model-calibration                         # -> evaluator_calibration.csv (GPU)
 # See docs/synthetic-evaluators.md for the populations, the run order and the output layout.
 #
-# LLM judge (the baseline beside the evaluators: same staged items, annotator guidelines as
-# the prompt; any OpenAI-compatible endpoint, CPU-side):
+# LLM judge (the baseline beside the evaluators: same staged items, the guideline documents
+# and UI questions as the prompt; any OpenAI-compatible endpoint, CPU-side):
 #   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid DRY_RUN=1
 #   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid
 #   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid VARIANT=few-shot

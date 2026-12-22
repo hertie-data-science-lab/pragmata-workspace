@@ -43,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import eval_common as ec
+import judge_client as jc
 import judge_prompt as jp
 import workspace as ws
 
@@ -165,10 +166,11 @@ def file_run(run: SimpleNamespace, results: list[dict], summary: dict) -> Path:
         models_returned=summary["models_returned"],
         prompt={
             "scaffold_sha256": ws.sha256_file(jp.SCAFFOLD),
-            "system_prompt_sha256": jp.sha256_text(run.system),
-            "response_schema_sha256": jp.sha256_text(
-                json.dumps(run.schema, sort_keys=True)
-            ),
+            "system_prompt_sha256": run.system_prompt_sha256,
+            "response_schema_sha256": run.response_schema_sha256,
+            "extractor_version": jc.EXTRACTOR_VERSION,
+            # What each item was asked: one request per label, or "all" in one (joint).
+            "asks": [ask.name for ask in run.asks],
             "ui_catalogue_pragmata_sha": run.ui.pragmata_sha,
             "ui_catalogue_de_sha256": run.ui.locale_sha256,
         },

@@ -30,3 +30,8 @@ full-record:
 
 no-constraints:
   show_constraints: false
+
+# All of an item's labels in one request and one answer object, instead of one request per
+# label.
+joint:
+  joint: true

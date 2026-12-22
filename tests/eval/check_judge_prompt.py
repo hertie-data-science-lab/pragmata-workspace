@@ -4,9 +4,10 @@
     .venv/bin/python tests/eval/check_judge_prompt.py
     .venv/bin/python tests/eval/check_judge_prompt.py --show retrieval   # print a prompt
 
-What it holds in place: the prompt is built from the annotator documents (verbatim, whole),
-the annotation-pin UI catalogue (imported, in UI order) and the scaffold file - and from
-nothing else. Every item, export row and document used here is made up; no real data is
+What it holds in place: the prompt is built from the two guideline documents (verbatim,
+whole), the annotation-pin UI catalogue (imported, in UI order) and the scaffold file - and
+from nothing else - and one request asks for one label, named after everything the requests
+of an item share. Every item, export row and document used here is made up; no real data is
 read unless `--guidelines-dir` (or the committed docs/annotation-guidelines/) supplies the
 real documents, which are then checked for verbatim inclusion too.
 """
@@ -72,8 +73,9 @@ def check_configs() -> None:
         reference["few_shot"],
         reference["reasoning"],
         reference["full_record"],
-    ) == (False, False, False), (
-        "the reference is zero-shot, direct, primary content only"
+        reference["joint"],
+    ) == (False, False, False, False), (
+        "the reference is zero-shot, direct, primary content only, one label per request"
     )
     for name in names:
         config = jp.load_judge_config(name)
@@ -84,7 +86,14 @@ def check_configs() -> None:
         )
         # What judges are compared on is the reference's, not restated per judge.
         own = yaml.safe_load((jp.JUDGE_CONFIGS / f"{name}.yaml").read_text())
-        for key in ("few_shot", "reasoning", "full_record", "show_constraints", "seed"):
+        for key in (
+            "few_shot",
+            "reasoning",
+            "full_record",
+            "show_constraints",
+            "joint",
+            "seed",
+        ):
             assert key not in own, f"{name}.yaml restates {key}"
             assert getattr(config, key) == reference[key]
     assert jp.load_judge_config("open-mid").logprobs is True
@@ -158,6 +167,7 @@ def check_configs() -> None:
             ("reasoning", "true"),
             ("few_shot", "true"),
             ("full_record", "true"),
+            ("joint", "true"),
         ):
             refused_file(f"{switch}: {value}\n", "only a named variant")
         # ... while it may set what is the endpoint's: these all load, as the reference.
@@ -262,13 +272,19 @@ def build(task, config, ui, scaffold, guidelines, programmes, **kwargs) -> str:
 def check_prompt(ui, scaffold, guidelines, programmes) -> None:
     config = jp.load_judge_config("open-mid")
 
-    def variant(name: str):
-        return jp.load_judge_config("open-mid", [name])
+    def variant(*names: str):
+        return jp.load_judge_config("open-mid", list(names))
 
     # The opening says what the task is and what follows; it states no precedence. (A
     # keyword guard on the German wording, no more: it catches the old sentence coming back.)
     assert "Reihenfolge" not in scaffold["opening"]
     assert "Maßgeblich" not in scaffold["opening"]
+    # The instruction refers to the line appended to the item by the name that line has.
+    announced = scaffold["item_question"].split(":")[0]
+    for name in ("output_single", "output_single_reasoning"):
+        assert f"„{announced}“" in scaffold[name], name
+    every_variant = list(yaml.safe_load(jp.VARIANTS.read_text()))
+    output_heading = f"# {scaffold['headings']['output']}"
 
     for task in ec.TASKS:
         prompt = build(task, config, ui, scaffold, guidelines, programmes)
@@ -302,6 +318,11 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
             jp._fill(scaffold["input_supporting"], supporting_field=supporting) in full
         )
 
+        # Both documents are in every prompt, whatever the variant.
+        for name in every_variant:
+            other = build(task, variant(name), ui, scaffold, guidelines, programmes)
+            assert all(guidelines[key].text in other for key in jp.GUIDELINE_FILES)
+
         # The constraint hints follow the switch, and generation has none to show.
         has_hints = f"# {scaffold['headings']['constraints']}" in prompt
         assert has_hints == bool(ui.constraints[task]), task
@@ -313,22 +334,73 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
         assert f"# {scaffold['headings']['constraints']}" not in quiet
         assert all(c["message"] not in quiet for c in ui.constraints[task])
 
-        # Reasoning: the free-text field comes first in the schema and in the instruction.
-        assert list(
-            jp.response_schema(task, ui, reasoning=False)["properties"]
-        ) == list(ec.LABELS[task])
-        schema = jp.response_schema(task, ui, reasoning=True)
-        assert list(schema["properties"]) == [jp.REASONING_FIELD, *ec.LABELS[task]]
-        assert schema["properties"][ec.LABELS[task][0]]["enum"] == [ui.yes, ui.no]
+        # Every question is listed with its answer field, the label identifier, in UI order.
+        labels = ec.LABELS[task]
+        lines = jp.question_lines(task, ui)
+        assert tuple(lines) == labels
+        for number, (label, wording) in enumerate(ui.questions[task], start=1):
+            assert lines[label] == f"{number}. {wording} [{label}]"
+            assert prompt.count(lines[label]) == 1
+
+        # The reference asks ONE label per request. Which one is not in the system prompt -
+        # that is one text for all of an item's requests - but appended to the item: the
+        # question's line exactly as it is listed. The schema has that one field.
+        instruction = prompt.split(output_heading)[1]
+        assert not any(f'"{label}"' in instruction for label in labels)
         assert jp.REASONING_FIELD not in prompt
-        assert jp.REASONING_FIELD in build(
+        for label in labels:
+            suffix = jp.render_question(task, label, ui, scaffold)
+            assert suffix == "\n\n" + jp._fill(
+                scaffold["item_question"], question=lines[label]
+            )
+            schema = jp.response_schema(task, ui, reasoning=False, only=label)
+            assert list(schema["properties"]) == schema["required"] == [label]
+            assert schema["properties"][label]["enum"] == [ui.yes, ui.no]
+            assert schema["additionalProperties"] is False
+        assert len(
+            {jp.render_question(task, la, ui, scaffold) for la in labels}
+        ) == len(labels)
+
+        # Reasoning: the free-text field comes first, in the schema and the instruction,
+        # and precedes the single label in each one-label request.
+        reasoned = build(
             task, variant("reasoning"), ui, scaffold, guidelines, programmes
         )
+        assert reasoned.split(output_heading)[0] == prompt.split(output_heading)[0]
+        assert jp.REASONING_FIELD in reasoned.split(output_heading)[1]
+        for label in labels:
+            schema = jp.response_schema(task, ui, reasoning=True, only=label)
+            assert list(schema["properties"]) == [jp.REASONING_FIELD, label]
+            assert schema["required"] == [jp.REASONING_FIELD, label]
 
-        check_nothing_of_our_own(task, prompt, ui, scaffold, guidelines)
+        # Joint: one change from the reference - the same prompt up to the output section,
+        # which then names every label, and one schema with all of them in UI order.
+        joint = build(task, variant("joint"), ui, scaffold, guidelines, programmes)
+        assert joint.split(output_heading)[0] == prompt.split(output_heading)[0]
+        listed = ", ".join(f'"{label}"' for label in labels)
+        assert listed in joint.split(output_heading)[1]
+        assert list(
+            jp.response_schema(task, ui, reasoning=False)["properties"]
+        ) == list(labels)
+        schema = jp.response_schema(task, ui, reasoning=True)
+        assert list(schema["properties"]) == [jp.REASONING_FIELD, *labels]
+        both = build(
+            task, variant("joint", "reasoning"), ui, scaffold, guidelines, programmes
+        )
+        assert jp.REASONING_FIELD in both and listed in both
+
+        for names in ([], ["joint"]):
+            check_nothing_of_our_own(
+                task,
+                build(task, variant(*names), ui, scaffold, guidelines, programmes),
+                ui,
+                scaffold,
+                guidelines,
+            )
     print(
-        "ok  prompt: section order, no precedence rule, not-shown line for every task,\n"
-        "    constraint and reasoning switches"
+        "ok  prompt: section order, no precedence rule, not-shown line for every task, "
+        "one label\n    per request named after the item, constraint, reasoning and "
+        "joint switches"
     )
 
 
@@ -359,6 +431,7 @@ def check_nothing_of_our_own(task, prompt, ui, scaffold, guidelines) -> None:
             "input_main",
             "not_shown_intro",
             "output_direct",
+            "output_single",
         )
     ]
     for sentence in (*sentences, *scaffold["not_shown"].values()):
@@ -522,7 +595,8 @@ def main() -> int:
     ap.add_argument(
         "--show",
         choices=list(ec.TASKS),
-        help="Print the zero-shot prompt for a made-up item of this task, and stop.",
+        help="Print the reference prompt (zero-shot, one label per request) for a "
+        "made-up item of this task, and stop.",
     )
     args = ap.parse_args()
 
@@ -540,8 +614,10 @@ def main() -> int:
         guidelines = jp.load_guidelines(args.guidelines_dir)
         print("=== SYSTEM ===")
         print(build(args.show, config, ui, scaffold, guidelines, programmes))
-        print("\n=== USER ===")
-        print(jp.render_item(args.show, ITEMS[args.show], ui, scaffold, programmes))
+        item = jp.render_item(args.show, ITEMS[args.show], ui, scaffold, programmes)
+        for label in ec.LABELS[args.show]:
+            print(f"\n=== USER (request for {label}) ===")
+            print(item + jp.render_question(args.show, label, ui, scaffold))
         return 0
 
     check_configs()

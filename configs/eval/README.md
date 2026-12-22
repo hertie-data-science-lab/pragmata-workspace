@@ -58,7 +58,7 @@ is - values behind reported numbers, not operator knobs:
 - `_reference.yaml` is what every judge shares, and a per-judge file may only name its model
   and endpoint on top - enforced: a per-judge file that sets one of the switches deciding
   what the judge is shown and asked (`few_shot`, `reasoning`, `full_record`,
-  `show_constraints`) is refused, so a run filed as `<judge>-reference` is the
+  `show_constraints`, `joint`) is refused, so a run filed as `<judge>-reference` is the
   reference. Judges are compared side by side; a setting restated per judge is a
   setting that can drift between them.
 - A variant changes one switch for any judge and names the output directory, so a variant

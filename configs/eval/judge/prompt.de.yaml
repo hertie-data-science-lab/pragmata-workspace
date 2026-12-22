@@ -63,8 +63,8 @@ constraints_intro: >-
 constraint_line: >-
   Bei „$when_title“ = $when_answer und „$then_title“ = $then_answer: „$message“
 
-# What the annotators already knew when they started: what the Publikationsbot is, who uses
-# it, and which programme area an item belongs to. Written from this repository's docs
+# The task's context, which the documents take for granted: what the Publikationsbot is, who
+# uses it, and which programme area an item belongs to. Written from this repository's docs
 # (README.md, docs/IMPLEMENTATION-GUIDE.md, the querygen specs' role lists) and confirmed by
 # the project team on 2026-12-22.
 context: >-
@@ -99,6 +99,7 @@ not_shown:
     das Feld „$supporting_field“, das den Annotator:innen in der Annotationsoberfläche
     eingeklappt unterhalb dieser Felder zur Verfügung stand
 
+# The `joint` variant: all of the task's questions answered in one object.
 output_direct: >-
   Antworte ausschließlich mit einem JSON-Objekt, das genau die folgenden Felder in dieser
   Reihenfolge enthält: $label_fields. Jedes Feld hat den Wert "$yes" oder "$no".
@@ -108,6 +109,25 @@ output_reasoning: >-
   "$reasoning_field" zuerst deine Überlegungen zu dem Eintrag als Text und beantworte
   danach die Fragen. Jedes der übrigen Felder hat den Wert "$yes" oder "$no".
 
+# The reference mode asks one question per request, so that the probability of each answer
+# is not conditioned on the model's other answers. The prompt lists every question either
+# way; the question to answer is named at the very end of the entry (`item_question`), after
+# everything the requests of one item have in common, so a server's prefix cache can reuse
+# the system prompt and the item text across them. $label_fields is not used here: the
+# sentence is the same for every question.
+output_single: >-
+  Am Ende des Eintrags ist unter „Zu beantwortende Frage“ eine der oben aufgeführten Fragen
+  mit ihrem Feldnamen genannt. Beantworte ausschließlich diese eine Frage. Antworte
+  ausschließlich mit einem JSON-Objekt, das genau ein Feld enthält: den Feldnamen der
+  genannten Frage mit dem Wert "$yes" oder "$no".
+output_single_reasoning: >-
+  Am Ende des Eintrags ist unter „Zu beantwortende Frage“ eine der oben aufgeführten Fragen
+  mit ihrem Feldnamen genannt. Beantworte ausschließlich diese eine Frage. Antworte
+  ausschließlich mit einem JSON-Objekt, das genau zwei Felder in dieser Reihenfolge
+  enthält: "$reasoning_field", dann den Feldnamen der genannten Frage. Schreibe in
+  "$reasoning_field" zuerst deine Überlegungen zu dem Eintrag als Text und beantworte
+  danach die Frage mit dem Wert "$yes" oder "$no".
+
 # Few-shot variant only.
 examples_intro: >-
   Die folgenden Einträge haben die Annotator:innen übereinstimmend beantwortet. Sie sind
@@ -116,4 +136,7 @@ example_title: "Beispiel $number"
 example_answers: "Antworten der Annotator:innen:"
 
 item_programme: "Programmbereich: $programme"
+# Appended to the entry in the reference mode, followed by the question's line exactly as it
+# stands in the list of questions.
+item_question: "Zu beantwortende Frage: $question"
 supporting_role: "ergänzender Kontext"

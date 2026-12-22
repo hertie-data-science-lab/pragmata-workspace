@@ -4,8 +4,10 @@
     PRAGMATA_EVAL_SRC=<eval pin>/src .venv/bin/python tests/eval/check_judge_output.py
 
 Runs the judge against the local mock for all three tasks into a scratch data tree, checks
-the directory it files (including the full-record variant's join), and then scores it with `score_synthetic_predictions.py --judge`,
-i.e. `pragmata eval score --prediction-id` at the eval pin. Grounding must come out scored:
+the directory it files - one row per item whether the labels were asked one per request
+(the reference) or all in one (`joint`), and the full-record variant's join - and then
+scores it with `score_synthetic_predictions.py --judge`, i.e. `pragmata eval score
+--prediction-id` at the eval pin. Grounding must come out scored:
 a judge answers all five labels, so the `evaluator_labels_incomplete` path does not apply.
 
 Every item is made up and nothing leaves this machine. Without PRAGMATA_EVAL_SRC the
@@ -62,9 +64,35 @@ def judge(tmp: Path, guidelines_dir: Path, task: str, model: str, variants=()) -
     return run, results, summary, jo.file_run(run, results, summary)
 
 
+def cells_as_generated(run, predictions, probabilities) -> int:
+    """Each filed cell against what the mock generated for that label's own request.
+
+    The answer in predictions.csv; its P(yes) in probabilities.csv as read - a tie as 0.5,
+    a P(yes) below 0.5 beside a yes left alone - and a blank where it is one-sided. The
+    mock answers by prompt, so a cell filled from another label's request fails here.
+    Returns the number of blanks.
+    """
+    blanks = 0
+    for ask in run.asks:
+        for row in range(len(run.messages)):
+            user = je.user_message(run, row, ask)
+            for label in ask.labels:
+                expected = mock.expected_answer(run.system, user, label)
+                assert predictions.loc[row, label] == int(expected.answer)
+                cell = probabilities.loc[row, label]
+                if expected.p_yes is None:
+                    assert pd.isna(cell)
+                    blanks += 1
+                else:
+                    assert math.isclose(cell, expected.p_yes, abs_tol=1e-9)
+    return blanks
+
+
 def check_layout(tmp: Path, guidelines_dir: Path) -> None:
+    quiet = contextlib.redirect_stderr(io.StringIO())
     for task in ec.TASKS:
-        run, _results, summary, directory = judge(
+        before = mock.Handler.calls["requests"]
+        run, results, summary, directory = judge(
             tmp, guidelines_dir, task, "mock-logprobs"
         )
         assert directory == ec.PREDICTION_OUTPUTS / (
@@ -77,6 +105,20 @@ def check_layout(tmp: Path, guidelines_dir: Path) -> None:
             "predictions.csv",
             "probabilities.csv",
         ]
+        # The reference: one request per label of each item.
+        n_requests = len(run.frame) * len(ec.LABELS[task])
+        assert [ask.name for ask in run.asks] == list(ec.LABELS[task])
+        assert mock.Handler.calls["requests"] == before + n_requests
+        assert summary["n_requests"] == n_requests
+        assert summary["n_answered"] == len(run.frame) and summary["n_failed"] == 0
+        # The cache distinguishes the label: one line per (item, label), and a re-run
+        # asks nothing.
+        lines = (je.JUDGE_CACHE / run.prediction_id / "items.jsonl").read_text()
+        keys = [(r["item"], r["ask"]) for r in map(json.loads, lines.splitlines())]
+        assert len(set(keys)) == len(keys) == n_requests
+        with quiet:
+            assert je.execute(run, limit=None, overwrite=False) == results
+        assert mock.Handler.calls["requests"] == before + n_requests
 
         staged = client_checks.staged_fixture(task)
         text, text_pair = ec.TEXT_COLUMNS[task]
@@ -89,12 +131,14 @@ def check_layout(tmp: Path, guidelines_dir: Path) -> None:
             assert len(frame) == len(staged)
             assert list(frame["text"]) == list(staged[text])
             assert list(frame["record_uuid"]) == list(staged["record_uuid"])
-        for row, message in enumerate(run.messages):
-            for label in labels:
-                answer, p_yes = mock.expected_answer(message, label)
-                assert predictions.loc[row, label] == int(answer)
-                assert math.isclose(probabilities.loc[row, label], p_yes, abs_tol=1e-9)
-        assert pd.read_csv(directory / "failures.csv").empty
+        blanks = cells_as_generated(run, predictions, probabilities)
+        assert blanks == summary["n_label_probabilities_unreadable"] > 0
+        assert not (
+            (probabilities[labels] == 1.0) | (probabilities[labels] == 0.0)
+        ).any(axis=None), "a one-sided reading must be blank, never a hard 0 or 1"
+        failures = pd.read_csv(directory / "failures.csv")
+        assert failures.empty
+        assert list(failures.columns) == [*identity, *jo.FAILURE_COLUMNS]
 
         meta = json.loads((directory / "pragmata_predict.meta.json").read_text())
         assert sorted(meta) == ["created_at", "run_id", "task", "unlabeled_data_path"]
@@ -112,6 +156,9 @@ def check_layout(tmp: Path, guidelines_dir: Path) -> None:
         assert record["models_returned"] == ["mock-logprobs-served"]
         assert record["prompt"]["scaffold_sha256"] == ws.sha256_file(jp.SCAFFOLD)
         assert record["prompt"]["system_prompt_sha256"] == jp.sha256_text(run.system)
+        assert record["prompt"]["extractor_version"] == jc.EXTRACTOR_VERSION
+        assert record["prompt"]["asks"] == labels
+        assert record["judge_config"]["values"]["joint"] is False
         assert [g["sha256"] for g in record["guidelines"]] == [
             d.sha256 for d in run.guidelines.values()
         ]
@@ -121,7 +168,8 @@ def check_layout(tmp: Path, guidelines_dir: Path) -> None:
         assert record["generated_at"] and record["counts"] == summary
         assert record["evaluator_label_names"] == labels
     print(
-        "ok  layout: predictions, probabilities, failures, meta and provenance per task"
+        "ok  layout: one request per label, one row per item; predictions, "
+        "probabilities,\n    failures, meta and provenance per task"
     )
 
 
@@ -135,24 +183,53 @@ def check_other_cases(tmp: Path, guidelines_dir: Path) -> None:
     assert record["probabilities"] == "absent_endpoint_returned_no_logprobs"
     assert "probabilities.csv" not in record["files"]
 
-    # Items with no usable answer are failure rows - not predictions, and not dropped.
+    # Items with no usable answer are failure rows - not predictions, and not dropped. An
+    # item is answered only if every one of its requests was; the failure row names the
+    # labels that got no answer, and a re-run asks only for those.
+    quiet = contextlib.redirect_stderr(io.StringIO())
+    some_partial = some_answered = False
     for task in ec.TASKS:
         run, results, summary, directory = judge(
             tmp, guidelines_dir, task, "mock-malformed"
         )
-        failed = [r for r in results if r["status"] != "ok"]
-        assert failed, f"{task}: the fixture should produce failures"
+        never = {
+            (row, ask.name)
+            for row in range(len(run.messages))
+            for ask in run.asks
+            if mock.malformed_bucket(je.user_message(run, row, ask)) == 0
+        }
+        failed_rows = sorted({row for row, _ in never})
+        assert failed_rows, f"{task}: the fixture should produce failures"
+        assert [i for i, r in enumerate(results) if r["status"] != "ok"] == failed_rows
+        some_answered |= len(failed_rows) < len(run.frame)
+        some_partial |= any(
+            sum(1 for r, _ in never if r == row) < len(run.asks) for row in failed_rows
+        )
         failures = pd.read_csv(directory / "failures.csv")
         predictions = pd.read_csv(directory / "predictions.csv")
-        assert len(failures) == len(failed) == summary["n_failed"]
+        assert len(failures) == len(failed_rows) == summary["n_failed"]
         assert len(predictions) + len(failures) == len(run.frame)
         assert set(failures["error_kind"]) == {"malformed"}
-        assert failures["raw"].str.startswith("Die Antwort lautet").all()
         assert not predictions[list(ec.LABELS[task])].isna().any().any()
         keys = list(ec.ITEM_KEYS[task])
+        assert list(map(tuple, failures[keys].astype(str).values)) == list(
+            map(tuple, run.frame[keys].iloc[failed_rows].astype(str).values)
+        ), "a failure row carries its item's keys"
         assert not set(map(tuple, failures[keys].astype(str).values)) & set(
             map(tuple, predictions[keys].astype(str).values)
         )
+        for row, error, raw in zip(failed_rows, failures["error"], failures["raw"]):
+            named = {ask for r, ask in never if r == row}
+            assert {part.split(":")[0] for part in error.split("; ")} == named, error
+            assert raw.count("Die Antwort lautet") == len(named), raw
+        asked = mock.Handler.calls["requests"]
+        with quiet:
+            je.execute(run, limit=None, overwrite=False)
+        assert mock.Handler.calls["requests"] == (
+            asked + run.config.max_attempts * len(never)
+        ), "only the requests that failed are asked again"
+    assert some_partial, "the fixture should fail some but not all labels of an item"
+    assert some_answered, "the fixture should leave some items answered"
 
     # A few-shot example is shown to the judge and therefore neither judged nor filed.
     rows = [
@@ -192,7 +269,8 @@ def check_other_cases(tmp: Path, guidelines_dir: Path) -> None:
         "items": ["uuid-0"],
     }
     print(
-        "ok  cases: no logprobs -> no probabilities file; failure rows; few-shot excluded"
+        "ok  cases: no logprobs -> no probabilities file; a partly answered item is a "
+        "failure\n    row naming its gaps, and only those are re-asked; few-shot excluded"
     )
 
 
@@ -284,6 +362,50 @@ def check_full_record(tmp: Path, guidelines_dir: Path) -> None:
     )
 
 
+def check_joint(tmp: Path, guidelines_dir: Path) -> None:
+    """All labels in one request files the same one-row-per-item layout as the reference."""
+    for task in ec.TASKS:
+        labels = list(ec.LABELS[task])
+        before = mock.Handler.calls["requests"]
+        run, _results, summary, directory = judge(
+            tmp, guidelines_dir, task, "mock-logprobs", ["joint"]
+        )
+        assert directory.name == f"judge-mock-logprobs-joint-{task}-{POPULATION}"
+        n_items = len(run.frame)
+        assert [ask.name for ask in run.asks] == ["all"]
+        assert list(run.asks[0].schema["properties"]) == labels
+        assert mock.Handler.calls["requests"] == before + n_items
+        assert summary["n_requests"] == n_items
+        assert summary["n_answered"] == n_items and summary["n_failed"] == 0
+
+        reference = ec.PREDICTION_OUTPUTS / (
+            f"judge-mock-logprobs-reference-{task}-{POPULATION}"
+        )
+        assert sorted(p.name for p in directory.iterdir()) == sorted(
+            p.name for p in reference.iterdir()
+        )
+        predictions = pd.read_csv(directory / "predictions.csv")
+        probabilities = pd.read_csv(directory / "probabilities.csv")
+        for name, frame in (
+            ("predictions", predictions),
+            ("probabilities", probabilities),
+        ):
+            assert list(frame.columns) == list(
+                pd.read_csv(reference / f"{name}.csv").columns
+            )
+            assert len(frame) == n_items
+        blanks = cells_as_generated(run, predictions, probabilities)
+        assert blanks == summary["n_label_probabilities_unreadable"]
+        record = json.loads(
+            (directory / "predict_provenance.workspace.json").read_text()
+        )
+        assert record["judge_config"]["values"]["joint"] is True
+        assert record["prompt"]["asks"] == ["all"]
+        # With failures too: one request fails, one item fails. (Scored below.)
+        judge(tmp, guidelines_dir, task, "mock-malformed", ["joint"])
+    print("ok  joint: one request per item for all labels, same one-row-per-item files")
+
+
 def score(tmp: Path, *arguments: str) -> list[dict]:
     """Run the scorer's own main() on the scratch tree; return the CSV it wrote."""
     out_dir = tmp / "reports"
@@ -328,7 +450,7 @@ def check_scoring(tmp: Path) -> None:
 
     # Partial retrieval panels - a chunk that failed - are dropped by the scorer's own
     # completeness rule rather than scored short.
-    failing = "judge-mock-malformed-reference"
+    failing = "judge-mock-malformed-joint"
     rows = [r for r in score(tmp, "--judge", failing) if r["task"] == "retrieval"]
     assert rows and all(int(r["n_panels_skipped"]) > 0 for r in rows), rows
 
@@ -367,6 +489,7 @@ def main() -> int:
         check_layout(tmp, guidelines_dir)
         check_other_cases(tmp, guidelines_dir)
         check_full_record(tmp, guidelines_dir)
+        check_joint(tmp, guidelines_dir)
         if os.environ.get("PRAGMATA_EVAL_SRC"):
             check_scoring(tmp)
         else:
