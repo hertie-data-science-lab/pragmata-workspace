@@ -17,6 +17,7 @@ Import with the same preamble the annotation scripts use::
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import html
 import json
@@ -672,8 +673,8 @@ def export_sha256(exports: Path) -> str:
 
     Over `<programme>/<task>.csv` for every pooled programme and task, as a sorted
     manifest of path and file sha256 (an absent file is recorded as absent). It is what
-    ties a fold assignment to an export by content - the freeze date says where a tree
-    should have come from, this says what is in it.
+    ties a fold assignment, and everything staged by it, to an export by content - the
+    freeze date says where a tree should have come from, this says what is in it.
     """
     lines = []
     for programme in programmes(exports):
@@ -685,12 +686,13 @@ def export_sha256(exports: Path) -> str:
 
 
 def export_stamp(exports: Path) -> dict:
-    """What a file built from an export tree records about that tree.
+    """What every file staged from an export tree records about that tree.
 
     ``freeze_date`` is the pinned date ONLY for the pinned freeze. Any other tree gets
     null and ``canonical_freeze: false``: a tree passed with --exports is a development
-    input, and stamping it with the pin would pass it off as the citable dataset.
-    ``exports`` and ``export_sha256`` say which tree it was, and what was in it.
+    input, and stamping it with the pin would let it through every freshness check as the
+    citable dataset. require_fresh_staged_csv refuses such a file unless it is used on
+    purpose. ``exports`` and ``export_sha256`` say which tree it was, and what was in it.
     """
     canonical = is_canonical_exports(exports)
     shown = exports.resolve()
@@ -825,6 +827,172 @@ def load_folds(path: Path, rep: int = 0) -> tuple[pd.DataFrame, dict]:
     return one.rename(columns={fold_column(rep): "fold"}), sidecar
 
 
+# What a fold run adds to its configuration to say WHICH run it is. They are left out of
+# the configuration hash: the first two are per-run facts, and the seed is the one thing
+# runs of the same configuration are meant to differ in.
+_RUN_KEYS = ("raw_test_csv", "run_id", "random_seed")
+_SEED_TRAINER_ARGS = ("seed", "data_seed")
+
+
+def training_config_sha256(config: dict, trained_labels: list[str]) -> str:
+    """sha256 naming a training configuration: what makes a model, the seed apart.
+
+    Over the merged configuration exactly as it is handed to pragmata - checkpoint,
+    sequence length, every `train_kwargs` value - and the labels trained, because
+    grounding's narrowing changes the model and has no configuration key. Canonical JSON,
+    sorted keys, so it is a function of the values and not of YAML layout.
+
+    Two runs share a hash when they differ only in fold and seed, which is what makes K
+    folds one cross-fit and a second seed a replicate. A changed epoch ceiling, batch size
+    or threshold mode is another configuration and another hash - so a model trained under
+    a rejected configuration cannot stand in for the pinned one's fold.
+    """
+    shaped = copy.deepcopy(config)
+    kwargs = shaped.get("train_kwargs", {})
+    for key in _RUN_KEYS:
+        kwargs.pop(key, None)
+    trainer_args = kwargs.get("trainer_args")
+    if trainer_args is not None:
+        for key in _SEED_TRAINER_ARGS:
+            trainer_args.pop(key, None)
+        if not trainer_args:
+            del kwargs["trainer_args"]
+    payload = {"config": shaped, "trained_labels": list(trained_labels)}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def fold_run_id(task: str, rep: int, fold: int, seed: int, config_sha256: str) -> str:
+    """The training run id of one fold run: `<task>-rep<r>-fold<k>-s<seed>-c<config
+    hash, 8>`.
+
+    tlmtc names a run directory after its run id and otherwise invents a random one. A
+    cross-fit is K runs per task, per repetition of the folds, per seed, per configuration
+    tried; they have to coexist in one directory, be found again by prediction, and never
+    be mistaken for one another. So the id is a function of all five, and a run is found
+    by deriving its id rather than by looking for the newest. The repetition is in it
+    although a repetition has a seed of its own, because fold 2 of repetition 0 and fold 2
+    of repetition 1 hold out different queries whatever seed either was trained at.
+    """
+    return f"{task}-rep{rep}-fold{fold}-s{seed}-c{config_sha256[:8]}"
+
+
+def recorded_fold_run_id(record: dict) -> str | None:
+    """The id a fold run's own training record says it should have, or None if it cannot.
+
+    Recomputed from the record's repetition, fold, seed, configuration and trained labels
+    rather than read from a stored id, so the name is checked against what was trained: a
+    directory renamed, or copied under another configuration's name, no longer matches its
+    contents.
+    """
+    try:
+        return fold_run_id(
+            record["task"],
+            int(record["rep"]),
+            int(record["fold"]),
+            int(record["seed"]),
+            training_config_sha256(record["config"], record["trained_labels"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def record_folds(
+    folds_path: Path,
+    exports: Path,
+    pooled: dict[str, pd.DataFrame],
+    stamp: dict,
+    rep: int,
+) -> tuple[pd.DataFrame, dict]:
+    """One repetition of the assignment for a pooled export, indexed by record_uuid, and
+    the fields naming it.
+
+    Refused unless the assignment was built from THIS export, by content: the assignment's
+    sidecar records the sha256 of the export files it was built from (export_sha256) and
+    ``stamp`` - export_stamp of the tree being staged - carries the same hash of the tree
+    in hand. A date would not do, and nor would the record ids: a re-export with a changed
+    label keeps both and is still another export - what is trained on, and tested on,
+    has changed under the same ids.
+
+    Refused, too, unless the assignment covers the export: every pooled record must have
+    a fold and every assigned record must be in the pool. A record without a fold would
+    otherwise be dropped from training and from every held-out file alike, silently
+    shrinking the population.
+
+    The second value is what a staged file's sidecar records - ``k``, ``rep``,
+    ``rep_seed``, ``folds_csv`` and ``folds_sha256`` - so that what was staged can be
+    checked against the assignment later (require_current_folds), and so that a run
+    trained on it knows its repetition's seed without the assignment beside it.
+    """
+    folds, sidecar = load_folds(folds_path, rep)
+    shown = folds_path.resolve()
+    shown = shown.relative_to(ws.ROOT) if shown.is_relative_to(ws.ROOT) else shown
+    if sidecar.get("export_sha256") != stamp["export_sha256"]:
+        raise SystemExit(
+            f"{shown} was not built from the export at {exports}:\n"
+            f"  it records export_sha256 {sidecar.get('export_sha256')},\n"
+            f"  and this tree's files hash to   {stamp['export_sha256']}.\n"
+            "  The same records with a changed label are a different export. Rebuild the "
+            "assignment\n  from this tree (`make eval-folds`), or stage from the tree it "
+            "was built on."
+        )
+    assigned = set(folds["record_uuid"])
+    in_pool = set().union(*(set(frame["record_uuid"]) for frame in pooled.values()))
+    if assigned != in_pool:
+        raise SystemExit(
+            f"{shown} does not cover the export at {exports}:\n"
+            f"  {len(in_pool - assigned)} annotated record(s) have no fold, and "
+            f"{len(assigned - in_pool)} assigned record(s) are not in the export.\n"
+            "  Rebuild it: `make eval-folds`."
+        )
+    return folds.set_index("record_uuid"), {
+        "k": int(sidecar["k"]),
+        "rep": rep,
+        "rep_seed": rep_seed(sidecar, rep),
+        "folds_csv": str(shown),
+        "folds_sha256": sidecar["output_sha256"],
+    }
+
+
+def require_current_folds(
+    sidecar: dict, path: Path, rep: int, fold: int, rebuild: str
+) -> None:
+    """Refuse a fold-staged file that is for another fold or another repetition of the
+    folds, or whose assignment has moved.
+
+    Fold 2 of repetition 0 and fold 2 of repetition 1 are different sets of queries, so
+    the repetition is checked exactly as the fold is, from the file's own sidecar and not
+    from the directory it was found in.
+
+    The fold-side twin of the freeze check in require_fresh_staged_csv, and the same silent
+    gap: staging cuts the export by whatever assignment existed when it ran, the assignment
+    is then rebuilt, and nothing downstream re-reads how the staged rows were chosen. The
+    sidecar names the assignment by path and sha256, so both are re-read here.
+    """
+    shown = path.relative_to(ws.ROOT) if path.is_relative_to(ws.ROOT) else path
+    if sidecar.get("rep") != rep:
+        raise SystemExit(
+            f"{shown} was staged for repetition {sidecar.get('rep')!r} of the folds, "
+            f"not {rep}.\n{rebuild}"
+        )
+    if sidecar.get("fold") != fold:
+        raise SystemExit(
+            f"{shown} was staged for fold {sidecar.get('fold')!r}, not {fold}.\n{rebuild}"
+        )
+    folds_csv = ws.ROOT / str(
+        sidecar.get("folds_csv")
+    )  # absolute paths survive the join
+    current = ws.sha256_file(folds_csv) if folds_csv.is_file() else None
+    if current != sidecar.get("folds_sha256"):
+        raise SystemExit(
+            f"{shown} was cut by the fold assignment {sidecar.get('folds_sha256')},\n"
+            f"  but {sidecar.get('folds_csv')} is now {current or 'absent'}. The folds "
+            f"moved after staging.\n{rebuild}"
+        )
+
+
 # --- staged inputs: the freshness guard both model stages apply --------------------------
 
 
@@ -844,6 +1012,7 @@ def require_fresh_staged_csv(
     rebuild: str,
     population: str | None = None,
     check_freeze: bool,
+    allow_noncanonical: bool = False,
 ) -> dict:
     """Refuse a staged CSV that has drifted from its sidecar or the pin; return the sidecar.
 
@@ -874,6 +1043,10 @@ def require_fresh_staged_csv(
       pin always makes it the previous dataset; on the prediction side only the annotated
       population is, the corpus population being pinned by the per-source sha256s and the
       curation-pin comparison in its own sidecar instead.
+    - ``allow_noncanonical``. A file staged from any tree but the pinned freeze carries no
+      freeze date (export_stamp) and is refused here, so that a development tree cannot
+      be trained or predicted on by accident. This is the explicit way to do it on
+      purpose; the null freeze date then travels into the run's own record.
     """
     if not path.exists():
         raise SystemExit(f"no staged CSV at {path.relative_to(ws.ROOT)}.\n{rebuild}")
@@ -897,7 +1070,28 @@ def require_fresh_staged_csv(
 
     if check_freeze:
         staged_freeze = sidecar.get("freeze_date")
-        if staged_freeze != FREEZE_DATE:
+        canonical = sidecar.get("canonical_freeze")
+        if canonical is False and staged_freeze is None:
+            if not allow_noncanonical:
+                raise SystemExit(
+                    f"{path.relative_to(ws.ROOT)} was staged from "
+                    f"{sidecar.get('exports')}, which is not the pinned\n"
+                    f"  freeze ({FREEZE_DATE}). Nothing trained or predicted from it is "
+                    "citable. Pass --allow-noncanonical\n  (make: NONCANONICAL=1) to use "
+                    f"it on purpose, or restage from the pinned freeze.\n{rebuild}"
+                )
+            print(
+                f"note: {path.relative_to(ws.ROOT)} is from a non-canonical export "
+                f"({sidecar.get('exports')}) - not citable.",
+                file=sys.stderr,
+            )
+        elif canonical is not True:
+            raise SystemExit(
+                f"{path.relative_to(ws.ROOT)} does not say whether it was staged from "
+                "the pinned freeze\n  (no canonical_freeze in its sidecar): it predates "
+                f"that record, when any tree was stamped\n  with the pin.\n{rebuild}"
+            )
+        elif staged_freeze != FREEZE_DATE:
             raise SystemExit(
                 f"{path.relative_to(ws.ROOT)} was pooled from freeze {staged_freeze!r}, but\n"
                 f"  configs/eval/freeze.conf now pins {FREEZE_DATE!r}. Using it would\n"
@@ -990,9 +1184,10 @@ def require_gpu(*, use_cpu: bool = False) -> None:
     surfaces a long way from its cause:
 
     - Inside the container the `make` default is `.venv/bin/python`, which is the HOST's venv
-      on the mounted workspace. Its torch is a cu130 build the driver cannot use, so
-      is_available() is False even though nvidia-smi shows four A100s. Pass
-      PY=<training venv>/bin/python.
+      on the mounted workspace and not the pinned training environment. On the driver
+      the host had when this was written its cu130 torch could not see the GPU at all -
+      is_available() False while nvidia-smi showed four A100s. Pass
+      PY=<training venv>/bin/python either way.
     - On the host itself, GPU compute is disabled by site policy (CUDA_VISIBLE_DEVICES is
       blanked), so no interpreter there can train or predict regardless of its torch.
 

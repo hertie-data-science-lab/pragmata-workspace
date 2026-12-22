@@ -249,7 +249,8 @@ def stage_annotated(exports: Path) -> int:
                 "programmes": programmes,
                 "contributing_programmes": contributing,
                 "excluded_programmes": sorted(ec.EXCLUDED_PROGRAMMES),
-                "freeze_date": ec.FREEZE_DATE,
+                # The pinned date for the pinned freeze only: ec.export_stamp.
+                **ec.export_stamp(exports),
                 "row_filter": "submitted",
                 "grain": f"item ({', '.join(ec.ITEM_KEYS[task])})",
                 "labels_dropped": list(ec.LABELS[task]),
@@ -498,7 +499,9 @@ def stage_corpus(corpus_dir: Path) -> int:
 # --- predict ---------------------------------------------------------------------------
 
 
-def staged_csv(task: str, population: str) -> tuple[Path, dict]:
+def staged_csv(
+    task: str, population: str, allow_noncanonical: bool = False
+) -> tuple[Path, dict]:
     """The staged CSV for a (task, population) and its sidecar, checked against the pin.
 
     The same discipline train_evaluators._training_csv applies, and for the same reason:
@@ -525,6 +528,7 @@ def staged_csv(task: str, population: str) -> tuple[Path, dict]:
         rebuild=rebuild,
         population=population,
         check_freeze=population == "annotated",
+        allow_noncanonical=allow_noncanonical,
     )
 
 
@@ -575,6 +579,7 @@ def predict(
     use_cpu: bool = False,
     batch_size: int | None = None,
     overwrite: bool = False,
+    allow_noncanonical: bool = False,
 ) -> Path:
     """Predict one population with one evaluator; return the population-named output dir.
 
@@ -601,7 +606,7 @@ def predict(
     `prediction_outputs/<run_id>/` can only be an interrupted run, since a completed one
     always moves.
     """
-    csv_path, sidecar = staged_csv(task, population)
+    csv_path, sidecar = staged_csv(task, population, allow_noncanonical)
     run = ec.resolve_evaluator_run(task, evaluator_run_id)
     # Printed whether resolved or given. An implicit "latest" is fine for a scratch run and
     # wrong for a published one, and the difference has to be visible in the run log rather
@@ -705,6 +710,9 @@ def predict(
             key: sidecar.get(key)
             for key in (
                 "freeze_date",
+                "canonical_freeze",
+                "exports",
+                "export_sha256",
                 # The staged split's own run, not this prediction's - the guard above has
                 # just established they are the same one, and recording it is what lets a
                 # testsplit directory say whose split it holds without the sidecar beside it.
@@ -798,6 +806,14 @@ def main() -> int:
         help="Force CPU inference, skipping the GPU check. Slow; for smoke tests.",
     )
     predict_parser.add_argument(
+        "--allow-noncanonical",
+        action="store_true",
+        help=(
+            "Use inputs staged from a tree that is not the pinned freeze. They carry no "
+            "freeze date, and nor does anything made from them: development only."
+        ),
+    )
+    predict_parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Replace an existing prediction for this (evaluator, population).",
@@ -817,6 +833,7 @@ def main() -> int:
         use_cpu=args.use_cpu,
         batch_size=args.batch_size,
         overwrite=args.overwrite,
+        allow_noncanonical=args.allow_noncanonical,
     )
     return 0
 

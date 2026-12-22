@@ -6,7 +6,7 @@ Per-task configuration lives in [`configs/eval/training/`](../configs/eval/train
 
 | Target | Does | Where it runs |
 |---|---|---|
-| `make eval-train-inputs` | pools the frozen export into `data/eval-inputs/training/<task>.csv` | either box, CPU-only |
+| `make eval-train-inputs` | pools the frozen export into `data/eval-inputs/training/<task>.csv`; with `FOLD=<k>` (and `REP=<r>`), [one fold](#training-one-fold) of it | either box, CPU-only |
 | `make eval-train-seqlen` | reports how much of each task's input the default sequence length truncates | either box, CPU-only |
 | `make eval-train TASK=<task>` | trains one evaluator into `data/eval/train_outputs/<run_id>/` | GPU host |
 | `make eval-audit-queries` | prints what can straddle a split or a fold, as counts: queries with several records, near-duplicate queries, shared grounding text, reused retrieval chunks | either box, CPU-only - needs the eval pin |
@@ -27,7 +27,7 @@ Two things are pinned separately, for different reasons.
 
 **The pragmata source** is the third of the [three pins](report-deliverables.md#the-three-pins). `PRAGMATA_EVAL_SRC` in `.env` points at a checkout that the script puts first on `sys.path`, shadowing the installed annotation pragmata - which for the pilot is a frozen demo commit with no eval module at all. The script tries a plain `import pragmata.api.eval` first and only falls back to the checkout when that finds no eval module, printing which one answered, so a run log names the commit it trained against.
 
-**The training extra is not in `uv.lock`, and the workspace venv cannot train.** The lock resolves `torch 2.12.0+cu130`, needing CUDA 13, while Hertie's `ds01` host caps at CUDA 12.2 on its driver (535.309.01) - so training runs in a container, not on the host. Create the container with the workspace mounted, then build the training environment by running the installs from *outside* `/workspace`. Inside it, uv picks up this repo's `pyproject.toml`, whose `constraint-dependencies` pin of `torch==2.12.0` makes the resolution fail. The full transitive pin set is [`configs/eval/train-requirements.txt`](../configs/eval/train-requirements.txt).
+**The training extra is not in `uv.lock`, and the workspace venv cannot train.** The lock resolves `torch 2.12.0+cu130`; the evaluators are trained on `torch 2.9.1+cu128`, and one lock cannot hold both. The cu128 build was chosen when Hertie's `ds01` host was on driver 535.309.01, which capped it at CUDA 12.2. The host is now on driver 580.178.04 (CUDA 13.0), so that cap is no longer the reason: the pinned training environment is kept for reproducibility - a retrained evaluator comes out of the environment the existing ones did - and it runs on the current driver (verified: `torch 2.9.1+cu128`, CUDA available, a training run through). Training runs in a container, not on the host, where GPU compute is disabled by site policy. Create the container with the workspace mounted, then build the training environment by running the installs from *outside* `/workspace`. Inside it, uv picks up this repo's `pyproject.toml`, whose `constraint-dependencies` pin of `torch==2.12.0` makes the resolution fail. The full transitive pin set is [`configs/eval/train-requirements.txt`](../configs/eval/train-requirements.txt).
 
 Inside the container `.venv/bin/python` is the *host's* venv and cannot train, so point the targets at the training venv per run:
 
@@ -37,7 +37,7 @@ cd /workspace
 make eval-train TASK=retrieval PY=$HOME/train-venv/bin/python
 ```
 
-`PRAGMATA_EVAL_SRC` is neither needed nor present in the container - it is not under `/workspace`, and only the workspace is mounted. It does not have to be: the training venv installs `pragmata[eval]` at the eval pin, which `train-requirements.txt` pins by commit, so there is one pragmata and nothing to shadow.
+`PRAGMATA_EVAL_SRC` is neither needed nor present in the container - it is not under `/workspace`, and only the workspace is mounted. It does not have to be: the training venv installs `pragmata[eval]` at the eval pin, which `train-requirements.txt` pins by commit, so there is one pragmata and nothing to shadow. That pin is a `git+https://` URL: the repository is public, so a fresh container installs it with no GitHub key.
 
 The three GPU targets refuse to start on an interpreter that cannot see a GPU, and name the two usual causes: the host's venv used inside the container, and site policy on the host outside a container. `--use-cpu` is the deliberate escape hatch for a smoke test.
 
@@ -68,7 +68,7 @@ A single split gives a held-out prediction to a quarter of the annotated items. 
 | File | Holds |
 |---|---|
 | `folds.csv` | `record_uuid, query_key, programme, fold_rep0 … fold_rep<R-1>` - one row per annotated record, one fold column per repetition |
-| `folds.csv.provenance.json` | freeze date, `export_sha256` (one hash over the export files it was built from), K, R, seed, `rep_seeds` and `deal_seeds`, the `draws` - per repetition the seed kept and every rejected draw with the label, fold and counts that rejected it - `query_key_version`, counts, the held-out folds lacking a class, and `output_sha256` - the hash every consumer names the assignment by |
+| `folds.csv.provenance.json` | freeze date, `export_sha256` (the export files it was built from, which staging compares), K, R, seed, `rep_seeds` and `deal_seeds`, the `draws` - per repetition the seed kept and every rejected draw with the label, fold and counts that rejected it - `query_key_version`, counts, the held-out folds lacking a class, and `output_sha256` - the hash every consumer names the assignment by |
 | `folds.feasibility.md` | the draws, kept and rejected; per label: items by class, whether it is trained and whether it reaches the reporting floor; per repetition: positives and negatives per task × label × held-out fold, and the least any training remainder is left with |
 
 All three are publishable: ids and counts, no annotator ids and no query text. `record_uuid` is the content hash the [curation keep-lists](../reproducibility/2026-07-01-annotation-curation/README.md) already publish.
@@ -115,9 +115,50 @@ A label that is *not* trained cannot fail and cannot reject a draw: whatever its
 
 The last two are not failures of the grouping - the folds are grouped by query on purpose - but they are what "held out" does not cover, and belong beside any cross-fitted number for those tasks.
 
-`EXPORTS=` builds from another tree, for development. It then requires `OUT=`: `configs/eval/folds/` only ever holds the assignment built on the pinned freeze. Without a corpus such a build treats each untraceable grounding record as a query of its own, and says so in the sidecar.
+`EXPORTS=` builds from another tree, for development. It then requires `OUT=`: `configs/eval/folds/` only ever holds the assignment built on the pinned freeze. Everything staged from such a tree is stamped as not the freeze, and training or predicting on it needs `NONCANONICAL=1` - see [provenance](#provenance-and-the-freshness-rule). Without a corpus such a build treats each untraceable grounding record as a query of its own, and says so in the sidecar.
 
-`tests/eval/check_folds.py` checks all of the above on synthetic data, with plain asserts: `PRAGMATA_EVAL_SRC=<checkout>/src .venv/bin/python tests/eval/check_folds.py`.
+### Training one fold
+
+`FOLD=<k>` switches the staging and training targets from the single split to one run of the cross-fit. `REP=<r>` names the repetition of the folds it belongs to and defaults to 0, the primary one; a full cross-fit of one task is K runs per repetition, 15 at the default 3 × 5. The assignment is read from `configs/eval/folds/`; `FOLDS=` names another.
+
+| Target | With `FOLD=<k>` (`REP=<r>`, default 0) |
+|---|---|
+| `make eval-train-inputs FOLD=<k>` | writes `data/eval-inputs/training/rep<r>-fold<k>/<task>.csv` (every row whose query is outside fold k of repetition r) and `<task>.heldout.csv` (that fold itself) |
+| `make eval-train TASK=<t> FOLD=<k>` | trains on the first, tests on the second, at the repetition's seed, as run `<t>-rep<r>-fold<k>-s<seed>-c<config hash>` |
+
+**The two training files have different shapes, because they have different readers.** The training CSV is the export's own shape and goes through pragmata like the single-split one: validated, consolidated to one row per item, renamed. The held-out file is handed to tlmtc as `raw_test_csv`, which tlmtc reads itself with no pragmata in between - so it is staged already in tlmtc's shape (`text`, `text_pair`, `split_group`, `label_*`, one row per item), produced by pragmata's own transform under the same grounding label narrowing as the run. The item's id columns sit beside those; tlmtc ignores them.
+
+**The validation split is query-grouped for grounding and generation, record-grouped for retrieval.** tlmtc still cuts a validation set out of the training remainder, and groups it on `split_group` when there is one. For grounding and generation the staged CSV carries the query key in that column, which pragmata passes through untouched. Retrieval cannot: pragmata derives its `split_group` from `record_uuid` and rejects an input column of that name, so its validation split keeps a record's chunks together but not a twice-answered query's two records. That affects early stopping and tuning inside a fold, never the held-out fold itself, which is cut by query for all three.
+
+**What `FOLD=` changes in the configuration.** Two tlmtc arguments are added to `train_kwargs` per run, and are not in `configs/eval/training/`: `raw_test_csv` and `run_id`. Given a test file tlmtc makes no test split, so the pinned `test_size` is not read, and `validation_size: 0.25` becomes a quarter of the training remainder (a fifth of the data at K=5) rather than of the whole pool.
+
+**Staging refuses a fold that cannot be trained**, for all three tasks and before writing anything: tlmtc requires both classes of every trained label in the training frame and in the test file. `make eval-folds` checks the same thing, with a margin on the training side, before it writes an assignment at all - so this refusal is the backstop for an assignment that did not come from it, or for labels that have changed since.
+
+**A fold is never retrained in place.** The run id is deterministic so that prediction can find it, and tlmtc does not refuse a run directory that already exists - it reuses the split parquets inside and trains on those, whatever the staged inputs now say. `eval-train FOLD=` therefore refuses an existing run directory of that id; move or delete it first.
+
+**A fold run's id is its identity: task, repetition, fold, seed and configuration.** `<t>-rep<r>-fold<k>-s<seed>-c<hash>`, where the hash is over the merged training configuration - every value under `configs/eval/training/` as handed to pragmata, plus the labels trained - with the seed and the two per-run keys left out. So the K runs of one cross-fit share a hash, a second seed is a second run beside the first, and a run trained at another configuration can never be picked up as the pinned one's: a run is found by deriving its id from the committed configuration, `REP=` and the seed, not by looking for "the fold 2 run". The repetition is in the id in its own right, although each has its own seed: fold 2 of repetition 0 and fold 2 of repetition 1 hold out different queries whatever either was trained at. A run's `train_provenance.workspace.json` records the repetition, the fold, the seed, the configuration and the labels, so the id can be recomputed from what was trained (`ec.recorded_fold_run_id`).
+
+**Repetitions never mix.** A fold of repetition r is staged under `rep<r>-fold<k>/` and its two sidecars record `rep` and `rep_seed`; `eval-train` reads the repetition from the sidecar, not from the directory name, and refuses a file staged for another one. The same fold number in two repetitions is two different sets of held-out queries, so a held-out file from the wrong repetition would test a model on queries it was trained on.
+
+**A fold run trains at its repetition's seed.** Repetition r of the folds has the seed `rep_seeds[r]` (42, 43, 44 at the defaults), and its K runs are trained at that value - so repetition 0 trains at the pinned seed 42, and the spread across repetitions carries the partition and the training seed together. That holds however the repetition came to be dealt: where a draw was rejected and the folds were dealt at a later seed (`deal_seeds`, [above](#cross-fitting-folds)), the runs still train at `rep_seeds[r]`, and the run id still carries it. `SEED=<s>` overrides it for one run, which is then a different run under its own id and belongs to no cross-fit of the repetition's own seed.
+
+**What a seed varies.** A fold run's seed - its repetition's, or `SEED=<s>` - is written to three places, because tlmtc 0.4.2 passes its own seed to only the first:
+
+| Where | What it seeds |
+|---|---|
+| `train_kwargs.random_seed` | tlmtc's train/validation split of the training remainder (`random_state = seed + attempt`, up to three attempts) |
+| `trainer_args.seed` | Hugging Face `TrainingArguments.seed`. tlmtc builds each model through `model_init`, and the Trainer re-seeds with this value just before calling it, so it fixes the classification head's initialisation, then dropout and every other draw from the global generators |
+| `trainer_args.data_seed` | the training sampler, i.e. the order of the batches |
+
+Left alone, the last two stay at the Trainer's default of 42 whatever `random_seed` says, so a "second seed" through `_common.yaml` would re-cut the validation split and then train the same initialisation in the same order. `SEED=` on `eval-train` does **not** vary the fold assignment (that is `REP=`, and `make eval-folds SEED=` when it is built), and a seed does not make a run repeatable bit for bit: `full_determinism` stays off, and for retrieval the Optuna sampler behind `hyperparameter_tuning` is created unseeded inside tlmtc, with no argument that reaches it. Read in tlmtc 0.4.2 and transformers 5.9.0; the training environment pins transformers 5.14.1, where the same three arguments exist but the behaviour has not been re-read. The single-split `eval-train` is untouched and takes neither `SEED=` nor `REP=`.
+
+**Cross-fitted numbers are out-of-fold for the weights, not for the configuration.** The values pinned in `configs/eval/training/*.yaml` were chosen on the single-split runs' test metrics - the seed-42 test quarter of the same annotated items. The folds now treat every one of those items as held out for some run. So no fold model predicts an item it was trained on, but every fold model was configured with those items' labels in view, and a cross-fitted metric is optimistic by whatever that selection bought. Say so wherever one is reported. It also fixes what may be compared from here on: a configuration, a seed or a threshold is chosen on a run's **inner validation split**, which tlmtc cuts from the training remainder, and never on the held-out fold. tlmtc writes the validation metric nowhere of its own - `evaluation/` holds test-set metrics only - so `eval-train` copies it into `train_provenance.workspace.json` as `inner_validation` (`metric`, `best`, `best_checkpoint`, `epochs_run`), read from the Trainer state at `logs/checkpoint-*/trainer_state.json`, whose `best_metric` is the value at the checkpoint that was kept and whose `log_history` has every epoch's. With a handful of positives in a validation split that number is noisy; it is the allowed comparison, not a precise one.
+
+`tests/eval/check_folds.py` checks all of the above on synthetic data, with plain asserts: `PRAGMATA_EVAL_SRC=<checkout>/src .venv/bin/python tests/eval/check_folds.py`. `tests/eval/check_fold_guards.py` holds the cases that must be refused, one per guard, each named with the weakening of the code it catches. It runs training for real up to the tlmtc call, where a stand-in asserts what tlmtc would have been handed. **No fold has been trained on a GPU yet**, so the following are checked against tlmtc 0.4.2's source and input contract but not by a run:
+
+- that `train_tlmtc` accepts the staged `raw_test_csv` and `run_id` end to end, and writes its metrics for the held-out file as it does for its own test split;
+- that tlmtc's validation split succeeds inside every fold. It needs both classes of every label on both sides, grouped, in three attempts; with a label down to a handful of positives in the training remainder that is not guaranteed;
+- that `evaluator_report.py` reads a fold run as it reads a single-split one - the run's `data/test.parquet` is then the held-out fold as tlmtc narrowed it.
 
 ## The two populations
 
@@ -190,13 +231,38 @@ make eval-score-synthetic POPULATION=annotated
 make eval-score-synthetic POPULATION=corpus
 ```
 
+The cross-fit replaces the single-split lines with one pass per fold. The assignment is built once and committed; a fold then needs:
+
+```bash
+make eval-folds                                        # once, on the pinned freeze; commit configs/eval/folds/
+make eval-train-inputs FOLD=0                          # CPU-only; REP=0, the primary repetition
+make eval-train   TASK=retrieval FOLD=0 PY=$PY         # -> train_outputs/retrieval-rep0-fold0-s42-c<hash>/
+# ...grounding and generation, then FOLD=1..4; then the same with REP=1 and REP=2 (seeds 43, 44)
+```
+
 Only the GPU lines need `PY=`. `RUN_ID` is optional, but treat it as required: omitted, the script resolves the latest evaluator for the task, prints that it did, and records it - right for a scratch run, wrong for a published one, because "latest" is a property of the box rather than of the numbers. Pass it for anything whose output leaves the machine.
 
 ## Provenance and the freshness rule
 
 Each stage writes two records, one per side of the staging boundary, and the input-side one is **checked** rather than merely written.
 
-**The staged CSV** ships a `.provenance.json` naming its inputs, what was filtered or dropped, and `output_sha256` - the CSV's own bytes. Training's names the freeze date and the programmes that contributed rows; prediction's names the population, the grain, and the label columns it dropped. `eval-train` and `eval-predict` both refuse to start unless that record is present and matches the CSV on disk. `eval-train`, `eval-train-seqlen` and `eval-predict POPULATION=annotated` additionally require it to name the freeze `configs/eval/freeze.conf` currently pins: without that the pin could move while a stale CSV is silently predicted on, since nothing downstream re-reads where the staged rows came from. `POPULATION=testsplit` requires it to name the evaluator run being applied.
+**The staged CSV** ships a `.provenance.json` naming its inputs, what was filtered or dropped, and `output_sha256` - the CSV's own bytes. Training's names the freeze date and the programmes that contributed rows; prediction's names the population, the grain, and the label columns it dropped. `eval-train` and `eval-predict` both refuse to start unless that record is present and matches the CSV on disk. `POPULATION=testsplit` requires it to name the evaluator run being applied.
+
+**The freeze stamp, and exactly what is checked.** Everything pooled from an export tree records four fields about that tree: `freeze_date`, `canonical_freeze`, `exports` and `export_sha256`. The date is the pinned one **only** when the tree is the pinned freeze - `data/annotation/exports-frozen/<FREEZE_DATE>/` or its pulled copy under `data/transfer/`; a tree named with `EXPORTS=` is stamped `freeze_date: null`, `canonical_freeze: false`. `export_sha256` is one hash over every pooled `<programme>/<task>.csv`.
+
+| Check | Applied by | To |
+|---|---|---|
+| the stamp says `canonical_freeze: true` and names the date `configs/eval/freeze.conf` pins now | `eval-train`, `eval-train-seqlen`, `eval-predict` | every training input; `POPULATION=annotated` |
+| the assignment was built from this export, by `export_sha256` | `eval-train-inputs FOLD=` | the tree being staged against the hash in `folds.csv.provenance.json` |
+| the file is for this fold of this repetition and its assignment has not been rebuilt since | `eval-train FOLD=` | the repetition, the fold and `folds_sha256` in the sidecar against what was asked for and the assignment on disk |
+| the held-out file and the training CSV were cut by the same assignment | `eval-train FOLD=` | the pair |
+
+The first check is why the pin cannot move while a stale CSV is silently trained or predicted on. A file staged from any other tree fails it, and `NONCANONICAL=1` is the explicit way through for development: the null freeze date then travels into the run's `train_provenance.workspace.json` and the prediction's record. Two limits, stated because the table could be read as more than it is:
+
+- "The pinned freeze" is decided by **where the tree is and what it is called**, not by its content. Nothing committed pins the freeze's bytes except the fold assignment's `export_sha256`. So the fold targets compare content, and the single-split targets compare path and date only.
+- The whole `corpus` population has no freeze and no freeze check; its provenance is the per-source hashes described next.
+
+A fold run's `train_provenance.workspace.json` carries the stamp, the repetition and its seed, the fold, K, the assignment by path and `folds_sha256`, the seed trained at, the configuration hash, and the held-out file with its sha256.
 
 The corpus population has no freeze, so its record carries the equivalent: each source JSONL's `sha256` beside the pin for it in [`reproducibility/2026-07-01-annotation-curation/pins.sha256`](../reproducibility/2026-07-01-annotation-curation/pins.sha256), and the comparison outcome. That outcome is recorded **either way** - a match means the predicted population is the corpus the annotations were drawn from, a mismatch means it is not, and both are facts the numbers rest on. `pin_sha256: null` is a third case: the bundle names no pin for that file.
 
