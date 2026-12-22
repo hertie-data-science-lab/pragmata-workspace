@@ -53,6 +53,19 @@ Timestamps come from the REST endpoint - the SDK and export CSVs drop per-respon
 0 2 * * * /home/azureuser/pragmata-workspace/scripts/daily.sh > /dev/null 2>&1
 ```
 
+## Annotator guidelines
+
+Two documents are the complete written guidance annotators received. `docs/annotation-guidelines/` holds a redacted PDF and a Markdown transcription of each; the originals are not published in this repository because they contain personal data, and are pinned below by sha256.
+
+- **Intro handout** (15.05.2026): [`intro-2026-05-15.redacted.pdf`](annotation-guidelines/intro-2026-05-15.redacted.pdf) (sha256 `c1f752d0715a3da7f6044de23a9f0d2d5351f8c2eca10eb5b1557692a1408f72`), transcribed in [`intro-2026-05-15.md`](annotation-guidelines/intro-2026-05-15.md). Original: `Annotationsprozess - Einführende Erläuterung.pdf`, sha256 `c19c55408bd0c0d2b0f6029835f83eaf8b64bb8d0917e1a186d55dbd36e79326`.
+- **FAQ** (09.06.2026, the date in its page header): [`faq-2026-06-09.redacted.pdf`](annotation-guidelines/faq-2026-06-09.redacted.pdf) (sha256 `e0cad4964cb76c7b7027574c5da6720c0100681da25732a5ef20ce19c2390f11`), transcribed in [`faq-2026-06-09.md`](annotation-guidelines/faq-2026-06-09.md). Original: a Word file downloaded as `260617_Annotation_FAQ_de.docx`, sha256 `a9c4f3360670c4f7258d2793909cbd465c52d0944c5158caed08b180df94d436` - the `260617` is only its download name, the document's own date is 09.06.2026. The redacted PDF is a Word export of a cleaned copy.
+- Redacted in both: the author names in the page headers (the date stays) and all document metadata. Redacted in the FAQ only: the avatar initials of the logged-in user in the grounding screenshot (pixels removed), and the Word file's records of who edited and commented - a display name, an email address and a directory user id. No guidance text and no other screenshot content was changed.
+- The `.md` files are verbatim transcriptions - typos, numbering and punctuation included - with `[Abbildung: ...]` image placeholders as the only additions. They match the redacted versions: the removed header names are their only departure from the originals' text. They are used as prompt text and reproduced in publications, so never edit them for style.
+- The FAQ is dated about three and a half weeks after the handout (25 days), so labels made before then were made without it. It covers retrieval and grounding only - there is no generation section.
+- The original FAQ carries one margin comment, "Gilt auch für Retrieval!", on its last question (no outside research). A comment is not body text, so the transcription omits it, and the redacted PDF is exported without it.
+- The in-tool Argilla guideline text was a placeholder: in pragmata at the annotation pin (`94e821965eaa7f3cc7a4951d35e1603604dd48f0`), `src/pragmata/core/annotation/locales/de.yaml` sets `guidelines:` to "Retrieval. TODO: Nach erster Annotationsiteration überarbeiten." (likewise Grounding, Generation).
+- The question wording in the UI is the `questions:` block of that same file - all eight configs in `configs/annotation/domains/` set `locale: de`. The FAQ's screenshots show exactly that German wording; the handout's screenshots show an earlier English wording that matches neither locale file at the pin.
+
 ## Backup & restore
 
 `scripts/annotation/argilla_backup.py` (`make annotation-backup`) takes a status-preserving snapshot of every Argilla dataset - records, metadata, suggestions, and responses with their `submitted`/`draft`/`discarded` status (the SDK's own `to_disk` drops response status). Read-only; writes a timestamped tree under `argilla_backup/<UTC-ts>/` plus a `manifest.json`.
