@@ -1,0 +1,35 @@
+# The named variants of a judge run. Each changes ONE thing about the reference
+# configuration (_reference.yaml) and applies to any judge:
+#
+#   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid VARIANT=few-shot
+#
+# Several may be combined (VARIANT="few-shot reasoning"); two that set the same key to
+# different values are refused. The output directory is named for the judge plus the
+# variants applied, in the order they are listed here, or `reference` when there are none.
+#
+# A variant may set only the switches that decide what the judge is shown and asked - and
+# is the only place they may be set: a per-judge file that sets one is refused. Under
+# `at_least` it may also name a value its switch needs as a MINIMUM. That is a floor, not
+# an overwrite: a judge whose own file already allows more keeps what it has.
+#
+# Pins, like the rest of this directory.
+
+few-shot:
+  few_shot: true
+
+reasoning:
+  reasoning: true
+  # Room for the free-text field that precedes the answers.
+  at_least:
+    max_tokens: 2048
+
+full-record:
+  full_record: true
+
+no-constraints:
+  show_constraints: false
+
+# All of an item's labels in one request and one answer object, instead of one request per
+# label.
+joint:
+  joint: true

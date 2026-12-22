@@ -1,0 +1,20 @@
+# LLM judge: the first proprietary hosted model, behind an OpenAI-compatible
+# chat-completions API. Running it sends the staged items to the provider named by the
+# base URL.
+#
+# Everything not set here comes from _reference.yaml. A pin - see _reference.yaml.
+
+# PLACEHOLDER - TO BE CONFIRMED. Hosted ids are usually undated aliases, so each run also
+# records the id the endpoint returned and the date.
+model: PLACEHOLDER-hosted-a-model-id
+serving: "PLACEHOLDER - provider and API, e.g. <provider> chat completions"
+
+base_url_env: JUDGE_HOSTED_A_BASE_URL
+api_key_env: JUDGE_HOSTED_A_API_KEY
+
+# Logprobs are not required of a hosted judge, and several hosted reasoning models reject
+# the parameter outright. Its probabilities stay absent.
+logprobs: false
+top_logprobs: null
+
+# If the endpoint rejects an explicit temperature or seed, set that key to null here.

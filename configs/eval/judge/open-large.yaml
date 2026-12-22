@@ -1,0 +1,17 @@
+# LLM judge: the large open-weights model, self-hosted with vLLM at reduced precision.
+#
+# Everything not set here comes from _reference.yaml. A pin - see _reference.yaml.
+
+# PLACEHOLDER - TO BE CONFIRMED on the model card. The id the vLLM server was started with,
+# which for a quantised build is usually the quantised repository's own id.
+model: PLACEHOLDER-open-weights-large-model-id
+# Recorded in each run's provenance. For this judge it is the only place the reduced
+# precision is stated, so name the quantisation scheme and bit width.
+serving: "PLACEHOLDER - e.g. vLLM <version>, <scheme> <n>-bit"
+
+base_url_env: JUDGE_OPEN_LARGE_BASE_URL
+api_key_env: JUDGE_OPEN_LARGE_API_KEY
+
+concurrency: 8
+
+# See open-mid.yaml on turning native thinking off through extra_body.
