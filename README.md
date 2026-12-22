@@ -62,7 +62,8 @@ make eval-train-seqlen         # diagnostic: sequence-length truncation per task
 make eval-train                # train one evaluator (TASK= required; grounding 2+ hours; GPU host)
 make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus)
 make eval-predict              # apply one evaluator (TASK= POPULATION= RUN_ID= BATCH_SIZE=; GPU host)
-make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION=; CPU box)
+make eval-judge                # LLM-judge baseline over one staged population (TASK= POPULATION= JUDGE= VARIANT=; DRY_RUN=1)
+make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION=; JUDGE=<id> for a judge; CPU box)
 make eval-model-metrics        # evaluator_metrics.csv                        (CPU-only)
 make eval-model-calibration    # evaluator_calibration.csv                    (GPU host)
 
@@ -86,7 +87,7 @@ make help                      # list every target
 
 - [Annotation pipeline](docs/annotation.md) - build flow, orchestrator, logging/reporting, annotator guidelines, backup/restore.
 - [Report deliverables](docs/report-deliverables.md) - the report deliverables, the three pins behind every number, the `data/eval/` ownership rule, and the runbook for cutting a new freeze.
-- [Synthetic evaluators](docs/synthetic-evaluators.md) - training the evaluators and applying them: the GPU environment, the recommended config per task, the two predicted populations, and what their numbers may and may not be read as.
+- [Synthetic evaluators](docs/synthetic-evaluators.md) - training the evaluators and applying them: the GPU environment, the recommended config per task, the two predicted populations, the LLM-judge baseline, and what their numbers may and may not be read as.
 - [Data dictionary](docs/data-dictionary.md) - the vocabulary (response / record / item / panel / query group), every column of every delivered CSV, and the caveats on reading them. Injected into each deliverable by hash.
 - [Data transport](docs/data-transport.md) - moving exports, the curated corpus, predictions and checkpoints between the CPU annotation box and the GPU eval box over Azure Blob.
 - [Reproducibility](docs/reproducibility.md) - the dated bundle convention and how to replay the lineage; the contract and the `repro-*` targets are in [`reproducibility/README.md`](reproducibility/README.md).

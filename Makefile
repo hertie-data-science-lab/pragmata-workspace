@@ -57,6 +57,14 @@
 #   make eval-model-calibration                         # -> evaluator_calibration.csv (GPU)
 # See docs/synthetic-evaluators.md for the populations, the run order and the output layout.
 #
+# LLM judge (the baseline beside the evaluators: same staged items, the guideline documents
+# and UI questions as the prompt; any OpenAI-compatible endpoint, CPU-side):
+#   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid DRY_RUN=1
+#   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid
+#   make eval-judge TASK=retrieval POPULATION=annotated JUDGE=open-mid VARIANT=few-shot
+#   make eval-score-synthetic POPULATION=annotated JUDGE=judge-open-mid-reference
+# See docs/synthetic-evaluators.md#the-llm-judge; the judges are pinned in configs/eval/judge/.
+#
 # Naming: every target is <namespace>-<operation>, the namespace being the tool or stage
 # it operates on — querygen-*, bot-*, combine-*, annotation-*, eval-*, transfer-*,
 # repro-*. Only the orchestrator (pipeline, plan) is bare. The stage targets share their
@@ -113,7 +121,7 @@ PIPELINE_ARGS := $(if $(ONLY),--only $(ONLY),) $(if $(FROM),--from $(FROM),) \
         eval-deliverables eval-annotation-tables eval-retrieval-manifest \
         eval-score-human eval-catalog \
         eval-train-inputs eval-train-seqlen eval-train \
-        eval-predict-inputs eval-predict eval-score-synthetic \
+        eval-predict-inputs eval-predict eval-judge eval-score-synthetic \
         eval-model-metrics eval-model-calibration \
         transfer-push transfer-pull transfer-verify \
         repro-pin repro-verify repro-reproduce venv-setup docs-check help
@@ -266,9 +274,29 @@ eval-predict: ## Eval prediction: one evaluator over one population -> data/eval
 	$(PY) scripts/eval/predict_evaluators.py predict $(TASK) --population $(POPULATION) \
 	  $(if $(RUN_ID),--evaluator-run-id $(RUN_ID),) $(if $(BATCH_SIZE),--batch-size $(BATCH_SIZE),)
 
-eval-score-synthetic: ## Eval prediction: score one predicted population -> synthetic_metric_estimates.<population>.csv (POPULATION=annotated|corpus, default annotated)
+# The LLM judge labels the same staged CSVs through an HTTP endpoint, so it needs the
+# workspace venv (the prompt's question wording is imported from the annotation-pin pragmata
+# installed there) and no GPU of its own. JUDGE names a file under configs/eval/judge/;
+# VARIANT is a space-separated list of names from _variants.yaml. DRY_RUN=1 renders the
+# prompts and prints token totals without calling anything; LIMIT=n is a smoke test that
+# files nothing; OVERWRITE=1 discards the run's cached answers.
+eval-judge: ## Eval judge: one LLM judge over one staged population -> data/eval/prediction_outputs/<judge_id>-<task>-<population>/ (TASK= POPULATION=annotated|corpus JUDGE= VARIANT= DRY_RUN=1 LIMIT= OVERWRITE=1)
+	@case "$(TASK)" in retrieval|grounding|generation) ;; *) \
+	  echo "usage: make eval-judge TASK=retrieval|grounding|generation POPULATION=annotated|corpus JUDGE=<judge> [VARIANT=<variant ...>] [DRY_RUN=1]"; exit 2 ;; esac
+	@case "$(POPULATION)" in annotated|corpus) ;; *) \
+	  echo "usage: make eval-judge TASK=$(TASK) POPULATION=annotated|corpus JUDGE=<judge>"; exit 2 ;; esac
+	@test -n "$(JUDGE)" || { echo "usage: make eval-judge TASK=$(TASK) POPULATION=$(POPULATION) JUDGE=<a name under configs/eval/judge/>"; exit 2; }
+	$(PY) scripts/eval/judge_evaluators.py $(TASK) --population $(POPULATION) --judge $(JUDGE) \
+	  $(foreach v,$(VARIANT),--variant $(v)) $(if $(DRY_RUN),--dry-run,) \
+	  $(if $(LIMIT),--limit $(LIMIT),) $(if $(OVERWRITE),--overwrite,) \
+	  $(if $(GUIDELINES),--guidelines-dir $(GUIDELINES),) $(if $(EXPORTS),--exports $(EXPORTS),)
+
+# JUDGE here is a judge ID (judge-<name>-<variant>, as eval-judge prints it), not a config
+# name: it selects that judge's prediction directories and names the output after it.
+eval-score-synthetic: ## Eval prediction: score one predicted population -> synthetic_metric_estimates.<population>.csv (POPULATION=annotated|corpus, default annotated; JUDGE=<judge_id> scores an LLM judge -> judge_metric_estimates.*.csv)
 	$(PY) scripts/eval/score_synthetic_predictions.py \
-	  --population $(if $(POPULATION),$(POPULATION),annotated) $(EVAL_ARGS)
+	  --population $(if $(POPULATION),$(POPULATION),annotated) \
+	  $(if $(JUDGE),--judge $(JUDGE),) $(EVAL_ARGS)
 
 # These two were one target behind PART=, which hid the fact that only one of them needs a
 # GPU. Split so the prerequisite is visible in the target name, as it is everywhere else.
