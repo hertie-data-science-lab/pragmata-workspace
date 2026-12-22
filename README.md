@@ -60,6 +60,7 @@ make eval-deliverables         # all seven deliverable targets, including the mo
 make eval-train-inputs         # pool the frozen export per task -> data/eval-inputs/training/
 make eval-train-seqlen         # diagnostic: sequence-length truncation per task
 make eval-train                # train one evaluator (TASK= required; grounding 2+ hours; GPU host)
+make eval-folds                # build the cross-fitting folds -> configs/eval/folds/  (K= REPS= SEED=)
 make eval-predict-inputs       # stage the unlabelled side  (POPULATION=annotated|corpus)
 make eval-predict              # apply one evaluator (TASK= POPULATION= RUN_ID= BATCH_SIZE=; GPU host)
 make eval-score-synthetic      # synthetic_metric_estimates.<population>.csv  (POPULATION=; CPU box)

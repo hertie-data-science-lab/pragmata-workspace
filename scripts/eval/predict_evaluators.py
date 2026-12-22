@@ -719,8 +719,9 @@ def predict(
         },
         predict_kwargs=predict_kwargs,
         # Recorded because it is what decides whether this output can be scored at all:
-        # grounding trains on three of its five labels, and pragmata's grounding SCORE schema
-        # requires all five, so a grounding prediction is short two columns the scorer demands.
+        # grounding is trained on fewer labels than it has (ec.TRAINED_LABELS), and pragmata's
+        # grounding SCORE schema requires all five, so a grounding prediction is short of
+        # columns the scorer demands.
         # Better named in the record than discovered from a schema error.
         evaluator_label_names=run.label_names,
     )

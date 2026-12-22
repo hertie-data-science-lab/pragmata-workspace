@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""Checks for the cross-fitting folds, on synthetic data. Plain asserts, no pytest.
+
+  PRAGMATA_EVAL_SRC=<pragmata checkout>/src .venv/bin/python tests/eval/check_folds.py
+
+Needs what the eval scripts themselves need - the workspace venv and the pragmata eval pin,
+because item labels are consolidated by pragmata's own code - and nothing else: no export,
+no GPU. Every row is generated here, so nothing in this file is annotation data.
+
+The synthetic export is built to contain the cases the fold builder exists for: a query
+with two different bot answers (two `record_uuid`s), grounding records whose query was
+annotated in no other task and is only reachable through the corpus, labels rare enough
+that a careless split leaves a fold without one class, and labels so rare that no split
+could avoid it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "eval"))
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+
+import build_folds as bf
+import eval_common as ec
+import train_evaluators as te
+
+K = 5
+SEED = 42
+PROGRAMMES = {"alpha": 60, "beta": 47, "gamma": 33}
+R = 3
+# Two labels that are not trained, pinned to a handful of minority items: (task, label,
+# minority class, n items). Far under the reporting floor, so held-out folds lack the class
+# - which is reported and fails nothing.
+RARE = [
+    ("grounding", "support_present", 0, 2),
+    ("grounding", "source_cited", 0, 4),
+]
+# Labels as scarce as they are on the pinned export, for scarce_export. The first and the
+# last are trained (ec.TRAINED_LABELS); fabricated_source is not.
+SCARCE = [
+    ("grounding", "contradicted_claim_present", 1, 12),
+    ("grounding", "fabricated_source", 1, 4),
+    ("generation", "unsafe_content", 1, 4),
+]
+
+
+def _uuid(*parts: object) -> str:
+    return hashlib.sha256("|".join(map(str, parts)).encode()).hexdigest()
+
+
+def synthetic_export() -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """Pooled per-task frames in the export's shape, and record_uuid -> query for all of it."""
+    rng = np.random.default_rng(7)
+    rows: dict[str, list[dict]] = {task: [] for task in ec.TASKS}
+    corpus: dict[str, str] = {}
+
+    def add_item(task: str, programme: str, record_uuid: str, query: str, extra: dict):
+        n_annotators = int(rng.choice([1, 1, 2, 3]))
+        truth = {label: bool(rng.random() < 0.4) for label in ec.LABELS[task]}
+        for annotator in range(n_annotators):
+            labels = {
+                label: value if rng.random() < 0.8 else not value
+                for label, value in truth.items()
+            }
+            row = {
+                "record_uuid": record_uuid,
+                "annotator_id": f"annotator-{annotator}",
+                "response_status": "submitted",
+                "calibration": n_annotators > 1,
+                "source_domain": programme,
+                **extra,
+                **labels,
+            }
+            if task != "grounding":
+                row["query"] = query
+            rows[task].append(row)
+
+    for programme, n_queries in PROGRAMMES.items():
+        for i in range(n_queries):
+            query = f"Frage {i} zu {programme}?"
+            first = _uuid(programme, i, "a")
+            # Every tenth query was answered twice: the second answer is a second record,
+            # which the generation and grounding rows carry. Where such a query has no
+            # generation row (i = 5, 25, 45), only the corpus ties its grounding record to
+            # the retrieval rows of the same question.
+            second = _uuid(programme, i, "b") if i % 10 == 5 else first
+            corpus[first] = corpus[second] = query
+            in_retrieval = i % 3 != 0
+            in_generation = i % 4 != 1
+            # i % 12 == 9 puts a query in grounding only - no export row carries its text.
+            in_grounding = i % 2 == 1 or not (in_retrieval or in_generation)
+            if in_retrieval:
+                n_chunks = int(rng.integers(2, 6))
+                for rank in range(1, n_chunks + 1):
+                    add_item(
+                        "retrieval",
+                        programme,
+                        first,
+                        query,
+                        {
+                            "chunk": f"Abschnitt {rank} von {first[:8]}",
+                            "chunk_id": f"{first[:8]}-{rank}",
+                            "chunk_rank": rank,
+                            "n_retrieved_chunks": n_chunks,
+                        },
+                    )
+            if in_generation:
+                add_item(
+                    "generation",
+                    programme,
+                    second,
+                    query,
+                    {"answer": f"A {second[:8]}"},
+                )
+            if in_grounding:
+                add_item(
+                    "grounding",
+                    programme,
+                    second,
+                    query,
+                    {"answer": f"A {second[:8]}", "context_set": f"K {second[:8]}"},
+                )
+
+    pooled = {task: pd.DataFrame(task_rows) for task, task_rows in rows.items()}
+    _pin(pooled, RARE)
+    return pooled, corpus
+
+
+def _pin(pooled: dict[str, pd.DataFrame], rare: list[tuple]) -> None:
+    """Give each listed label exactly n items of its minority class, in n queries."""
+    for task, label, minority, n in rare:
+        frame = pooled[task]
+        records = frame["record_uuid"].drop_duplicates()
+        chosen = records.iloc[np.linspace(0, len(records) - 1, n).astype(int)]
+        frame[label] = frame["record_uuid"].isin(chosen) == bool(minority)
+
+
+def scarce_export(pooled: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+    """The same export with three labels as scarce as the pinned export has them.
+
+    Four positives of a trained label cannot reach five held-out folds, so no draw of it
+    can be trained."""
+    scarce = {task: frame.copy() for task, frame in pooled.items()}
+    _pin(scarce, SCARCE)
+    return scarce
+
+
+REFUSED_LABEL = ("generation", "unsafe_content")
+N_REFUSED_POSITIVES = 12
+
+
+def refused_first_draw(pooled: dict[str, pd.DataFrame], corpus) -> dict:
+    """The same export with one trained label arranged so that the plain deal is refused.
+
+    Its twelve positive items all lie outside the last fold of repetition 0's first draw,
+    so that fold's held-out file would lack the class. Twelve is enough for a later draw
+    to reach every fold."""
+    task, label = REFUSED_LABEL
+    records = bf.record_queries(pooled, corpus)
+    programme = records.drop_duplicates("query_key").set_index("query_key")["programme"]
+    fold = records.set_index("record_uuid")["query_key"].map(
+        bf.assign_folds(programme, K, SEED)
+    )
+    frame = pooled[task]
+    outside = sorted(set(frame["record_uuid"][frame["record_uuid"].map(fold) != K - 1]))
+    chosen = outside[:: len(outside) // N_REFUSED_POSITIVES][:N_REFUSED_POSITIVES]
+    return {**pooled, task: frame.assign(**{label: frame["record_uuid"].isin(chosen)})}
+
+
+def untrained_changed(pooled: dict[str, pd.DataFrame], change) -> dict:
+    """The same export with every label that is NOT trained put through ``change``."""
+    changed = {}
+    for task, frame in pooled.items():
+        untrained = [
+            label for label in ec.LABELS[task] if label not in ec.TRAINED_LABELS[task]
+        ]
+        changed[task] = frame.assign(
+            **{label: change(frame[label]) for label in untrained}
+        )
+    return changed
+
+
+def write_export_tree(pooled: dict[str, pd.DataFrame], root: Path) -> None:
+    """The pooled frames as an export tree: <programme>/<task>.csv, plus one discarded row."""
+    for programme in PROGRAMMES:
+        (root / programme).mkdir(parents=True)
+        for task, frame in pooled.items():
+            part = frame[frame["source_domain"] == programme].drop(
+                columns="source_domain"
+            )
+            if task == "retrieval":
+                discarded = part.iloc[[0]].assign(
+                    response_status="discarded", annotator_id="annotator-9"
+                )
+                discarded[list(ec.LABELS[task])] = np.nan
+                part = pd.concat([part, discarded.astype(object)], ignore_index=True)
+            part.to_csv(root / programme / f"{task}.csv", index=False)
+
+
+def built(pooled, corpus, k=K, seed=SEED, repetitions=R) -> dict:
+    return bf.build(
+        pooled,
+        bf.record_queries(pooled, corpus),
+        k=k,
+        seed=seed,
+        repetitions=repetitions,
+    )
+
+
+def _fold_columns(repetitions=R) -> list[str]:
+    return [ec.fold_column(rep) for rep in range(repetitions)]
+
+
+def check_query_key() -> None:
+    base = ec.query_key("Wie hoch ist die Quote?")
+    assert base == ec.query_key("  wie  HOCH ist\tdie\u00a0Quote?\n"), "case/whitespace"
+    assert ec.query_key("ﬁnanzen") == ec.query_key("finanzen"), "NFKC"
+    assert ec.query_key("Straße") == ec.query_key("STRASSE"), "casefold"
+    assert len(base) == 64 and int(base, 16) >= 0
+    # Every way one question was found to come back as two under the first key.
+    same = {
+        "no question mark": "Wie hoch ist die Quote",
+        "space before the mark": "Wie hoch ist die Quote ?",
+        "zero-width space": "Wie hoch\u200b ist die Quote?",
+        "soft hyphen": "Wie hoch ist die Quo\u00adte?",
+        "byte-order mark": "\ufeffWie hoch ist die Quote?",
+        "quotes": "Wie hoch ist die \u201eQuote\u201c?",
+        "dash": "Wie hoch ist die Quote \u2013?",
+        "decomposed": unicodedata.normalize("NFD", "Wie hoch ist die Quote?"),
+    }
+    for how, text in same.items():
+        assert ec.query_key(text) == base, how
+    umlaut = ec.query_key("Wie hoch ist die Geb\u00fchr f\u00fcr \u00c4rzte & Co?")
+    for how, text in {
+        "transliterated": "Wie hoch ist die Gebuehr fuer Aerzte & Co?",
+        "decomposed umlaut": "Wie hoch ist die Gebu\u0308hr fu\u0308r A\u0308rzte & Co?",
+        "escaped": "Wie hoch ist die Geb&uuml;hr f\u00fcr \u00c4rzte &amp; Co?",
+        "escaped twice": "Wie hoch ist die Geb\u00fchr f\u00fcr \u00c4rzte &amp;amp; Co?",
+        "hyphenated": "Wie hoch ist die Ge-b\u00fchr f\u00fcr \u00c4rzte & Co?",
+    }.items():
+        assert ec.query_key(text) == umlaut, how
+    # It still tells questions apart: another word, another number.
+    assert base != ec.query_key("Wie hoch war die Quote?")
+    assert ec.query_key("Quote 2023?") != ec.query_key("Quote 2024?")
+    # The words the audit compares keep their boundaries; the key does not.
+    assert ec.query_words("  Wie hoch\tist die \u201eE-Mail\u201c-Quote?") == (
+        "wie hoch ist die e mail quote"
+    )
+    assert ec.query_key("E-Mail") == ec.query_key("email")
+
+
+def check_grouping(pooled, corpus, result) -> None:
+    assignment = result["assignment"]
+    assert list(assignment.columns) == [*ec.FOLD_ID_COLUMNS, *_fold_columns()]
+    assert not assignment["record_uuid"].duplicated().any()
+    # Every record of every task is assigned.
+    for task, frame in pooled.items():
+        assert frame["record_uuid"].isin(assignment["record_uuid"]).all(), task
+    # The same query has the same key in every task - including the twice-answered
+    # queries, whose retrieval rows and generation rows carry different record_uuids.
+    expected_key = {uuid: ec.query_key(query) for uuid, query in corpus.items()}
+    assert (
+        assignment["record_uuid"].map(expected_key) == assignment["query_key"]
+    ).all()
+    assert assignment.groupby("query_key")["record_uuid"].nunique().gt(1).any()
+    for column in _fold_columns():
+        # No query in two folds, in any repetition, whatever the task.
+        assert assignment.groupby("query_key")[column].nunique().eq(1).all()
+        record_fold = assignment.set_index("record_uuid")[column]
+        by_query = {}
+        for task in ("retrieval", "generation"):
+            frame = pooled[task]
+            folds = frame["record_uuid"].map(record_fold)
+            for query, fold in zip(frame["query"], folds):
+                assert by_query.setdefault(query, fold) == fold, (task, query)
+        assert set(assignment[column]) == set(range(K))
+
+
+def check_untraced_records(pooled, corpus) -> None:
+    # Without the corpus, a grounding-only record cannot be traced and is keyed on itself.
+    alone = bf.record_queries(pooled)
+    with_corpus = bf.record_queries(pooled, corpus)
+    assert (alone["key_source"] == "record").sum() > 0
+    assert set(with_corpus["key_source"]) == {"export", "corpus"}
+    assert with_corpus["query_key"].nunique() < alone["query_key"].nunique()
+    assert with_corpus["query_key"].nunique() == sum(PROGRAMMES.values())
+
+
+def check_corpus_tracing() -> None:
+    # A curated record is traced through pragmata's own record identity; one the import
+    # contract rejects (no chunks) is skipped, and run_bot.py's extra fields are ignored.
+    record = {
+        "query": "Wer?",
+        "answer": "Niemand.",
+        "context_set": "Kontext",
+        "language": "de",
+        "query_id": "q-1",
+        "chunks": [
+            {"chunk_id": "c2", "doc_id": "d", "chunk_rank": 2, "text": "t", "score": 1},
+            {"chunk_id": "c1", "doc_id": "d", "chunk_rank": 1, "text": "t"},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"alpha{ec.CURATED_SUFFIX}"
+        rejected = {**record, "query": "Was?", "chunks": []}
+        path.write_text(
+            json.dumps(record) + "\n" + json.dumps(rejected) + "\n", encoding="utf-8"
+        )
+        traced = bf.corpus_queries(Path(tmp))
+    canonical = "Wer?\x00Niemand.\x00Kontext\x00c1|c2"
+    assert traced == {hashlib.sha256(canonical.encode()).hexdigest(): "Wer?"}, traced
+
+
+def check_determinism(pooled, corpus, result) -> None:
+    again = built(pooled, corpus)
+    pd.testing.assert_frame_equal(result["assignment"], again["assignment"])
+    # Row order must not matter.
+    rng = np.random.default_rng(3)
+    shuffled = {}
+    for task, frame in pooled.items():
+        shuffled[task] = frame.iloc[rng.permutation(len(frame))].reset_index(drop=True)
+    reordered = built(shuffled, corpus)
+    pd.testing.assert_frame_equal(result["assignment"], reordered["assignment"])
+    other_seed = built(pooled, corpus, seed=SEED + 10)
+    for column in _fold_columns():
+        assert not result["assignment"][column].equals(other_seed["assignment"][column])
+
+
+def check_label_independence(pooled, corpus, result) -> None:
+    # No draw of the generated export is rejected, so it is the plain deal: every
+    # repetition dealt at its own seed, a function of the query key and the programme and
+    # of nothing else.
+    assert [draw["n_rejected"] for draw in result["draws"]] == [0] * R
+    assert [draw["rejected"] for draw in result["draws"]] == [[]] * R
+    assert [draw["deal_seed"] for draw in result["draws"]] == result["seeds"]
+    assert bf.redraw_labels(result["draws"]) == []
+    programme = (
+        result["assignment"].drop_duplicates("query_key").set_index("query_key")
+    )["programme"]
+    for rep in range(R):
+        dealt = bf.assign_folds(programme, K, SEED + rep)
+        again = bf.assign_folds(programme.iloc[::-1], K, SEED + rep)
+        assert dealt.to_dict() == again.to_dict()
+        assert (
+            result["assignment"]["query_key"].map(dealt)
+            == result["assignment"][ec.fold_column(rep)]
+        ).all()
+
+    # A label that is not trained has no say at all, whatever it holds - one class only,
+    # its opposite, or a handful of positives that no deal could spread over the folds.
+    def scarce(column: pd.Series) -> pd.Series:
+        return pd.Series(np.arange(len(column)) < 3, index=column.index)
+
+    refused = refused_first_draw(pooled, corpus)
+    for name, change in {
+        "flipped": lambda column: ~column.astype(bool),
+        "all positive": lambda column: column.astype(bool) | True,
+        "scarce": scarce,
+    }.items():
+        for export, expected in ((pooled, result), (refused, built(refused, corpus))):
+            changed = untrained_changed(export, change)
+            assert not changed["grounding"].equals(export["grounding"]), name
+            other = built(changed, corpus)
+            pd.testing.assert_frame_equal(
+                expected["assignment"], other["assignment"], obj=name
+            )
+            assert other["draws"] == expected["draws"], name
+    assert built(refused, corpus)["draws"][0]["n_rejected"] > 0
+
+    # A trained label can only reject a draw, and it does that by class counts alone.
+    # Both classes swapped in every label leaves every count's smaller side as it was.
+    flipped = {
+        task: frame.assign(
+            **{label: ~frame[label].astype(bool) for label in ec.LABELS[task]}
+        )
+        for task, frame in pooled.items()
+    }
+    pd.testing.assert_frame_equal(
+        result["assignment"], built(flipped, corpus)["assignment"]
+    )
+
+
+def check_redraw(pooled, corpus, result) -> None:
+    task, label = REFUSED_LABEL
+    assert label in ec.TRAINED_LABELS[task]
+    refused = refused_first_draw(pooled, corpus)
+    redrawn = built(refused, corpus)
+    draws = redrawn["draws"]
+
+    # The plain deal of repetition 0 leaves the last fold without a positive: rejected,
+    # and the record says at which seed, for which label and fold, with the counts.
+    first = draws[0]["rejected"][0]
+    assert first["deal_seed"] == SEED
+    assert {
+        "rep": 0,
+        "task": task,
+        "label": label,
+        "fold": K - 1,
+        "side": "heldout",
+        "n_positive": 0,
+        "n_negative": int(
+            result["counts"]
+            .query("rep == 0 and task == @task and label == @label and fold == @K - 1")[
+                ["n_positive", "n_negative"]
+            ]
+            .sum(axis=1)
+            .iloc[0]
+        ),
+    } in first["failing"]
+    assert bf.redraw_labels(draws) == [f"{task}/{label}"]
+
+    # Every repetition is the FIRST draw of its own fixed sequence that can be trained:
+    # the rejected ones are the seeds before it, in order, each one really untrainable,
+    # and the one kept is the plain deal at its seed.
+    programme = (
+        redrawn["assignment"].drop_duplicates("query_key").set_index("query_key")
+    )["programme"]
+    record_key = redrawn["assignment"].set_index("record_uuid")["query_key"]
+    for rep, draw in enumerate(draws):
+        assert draw["rep"] == rep and draw["n_rejected"] == len(draw["rejected"])
+        sequence = [SEED + rep + bf.REDRAW_STRIDE * d for d in range(bf.MAX_DRAWS)]
+        assert [r["deal_seed"] for r in draw["rejected"]] == sequence[
+            : draw["n_rejected"]
+        ]
+        assert draw["deal_seed"] == sequence[draw["n_rejected"]]
+        for rejected in draw["rejected"]:
+            folds = bf.assign_folds(programme, K, rejected["deal_seed"])
+            counts = bf.fold_class_counts(redrawn["items"], record_key.map(folds), K)
+            assert bf.infeasible(counts.assign(rep=rep)) == rejected["failing"]
+            assert rejected["failing"]
+        kept = bf.assign_folds(programme, K, draw["deal_seed"])
+        assert (
+            redrawn["assignment"]["query_key"].map(kept)
+            == redrawn["assignment"][ec.fold_column(rep)]
+        ).all()
+    assert redrawn["infeasible"] == []
+    trained = redrawn["counts"][redrawn["counts"]["trained"]]
+    assert (trained[["n_positive", "n_negative"]].min(axis=1) >= 1).all()
+    assert (
+        trained[["n_positive_train", "n_negative_train"]].min(axis=1)
+        >= bf.MIN_TRAIN_CLASS
+    ).all()
+    assert not redrawn["assignment"][ec.fold_column(0)].equals(
+        result["assignment"][ec.fold_column(0)]
+    )
+
+    # A redraw moves the deal and nothing else: the seed the repetition's fold runs are
+    # trained at is its nominal one, and the grouping and the stratification hold.
+    assert redrawn["seeds"] == [SEED + rep for rep in range(R)]
+    assert [draw["training_seed"] for draw in draws] == redrawn["seeds"]
+    check_programme_stratification(redrawn)
+    assert (
+        redrawn["assignment"].groupby("query_key")[_fold_columns()].nunique().eq(1)
+    ).all(axis=None)
+
+    # Deterministic: the same export gives the same draws and the same folds, in any row
+    # order, and a repetition is still independent of the ones built beside it.
+    again = built(refused, corpus)
+    pd.testing.assert_frame_equal(redrawn["assignment"], again["assignment"])
+    assert again["draws"] == draws
+    rng = np.random.default_rng(5)
+    shuffled = {
+        name: frame.iloc[rng.permutation(len(frame))].reset_index(drop=True)
+        for name, frame in refused.items()
+    }
+    reordered = built(shuffled, corpus)
+    pd.testing.assert_frame_equal(redrawn["assignment"], reordered["assignment"])
+    assert reordered["draws"] == draws
+    alone = built(refused, corpus, repetitions=1)
+    assert alone["draws"] == draws[:1]
+    for rep in range(1, R):
+        shifted = built(refused, corpus, seed=SEED + rep, repetitions=1)
+        assert shifted["assignment"][ec.fold_column(0)].equals(
+            redrawn["assignment"][ec.fold_column(rep)]
+        )
+        assert shifted["draws"][0]["deal_seed"] == draws[rep]["deal_seed"]
+    # One repetition's redraws never land on another repetition's seeds.
+    assert bf.REDRAW_STRIDE > R
+    tried = [
+        seed
+        for draw in draws
+        for seed in [draw["deal_seed"], *(r["deal_seed"] for r in draw["rejected"])]
+    ]
+    assert len(tried) == len(set(tried))
+
+
+def check_class_counts(pooled) -> None:
+    # Classes are counted as training will see them: the label columns pragmata's own
+    # training transform produces from the same rows, over the trained labels, tie rule
+    # and all - not a strict-majority count, which calls every tie negative.
+    ec.pragmata_eval()
+    from pragmata.core.eval.transforms import build_tlmtc_frame
+    from pragmata.core.schemas import eval_input
+    from pragmata.core.schemas.annotation_task import Task
+
+    # One grounding item with four responses, where it matters WHICH labels are
+    # consolidated together: unsupported_claim_present is tied two against two, and a tie
+    # takes the value of the first response that agrees with every label that is not
+    # tied. Over the two trained labels that is the first response; over all five it is
+    # the second, which says the opposite.
+    four = pd.concat([pooled["grounding"].iloc[[0]]] * 4, ignore_index=True).assign(
+        record_uuid=_uuid("four responses"),
+        annotator_id=[f"annotator-{i}" for i in range(4)],
+        support_present=True,
+        source_cited=True,
+        unsupported_claim_present=[False, True, True, False],
+        contradicted_claim_present=[True, True, True, False],
+        fabricated_source=[False, True, True, True],
+    )
+    pooled = {
+        **pooled,
+        "grounding": pd.concat([pooled["grounding"], four], ignore_index=True),
+    }
+    tied = bf.item_labels(pooled["grounding"], "grounding").set_index("record_uuid")
+    assert tied.loc[_uuid("four responses"), "unsupported_claim_present"] == 0
+    over_all = ec.consolidated_items(pooled["grounding"], "grounding").set_index(
+        "record_uuid"
+    )
+    assert over_all.loc[_uuid("four responses"), "unsupported_claim_present"] == 1
+
+    ties_kept_positive = 0
+    for task in ec.TASKS:
+        trained = list(ec.TRAINED_LABELS[task])
+        frame = pooled[task].astype({label: "int64" for label in ec.LABELS[task]})
+        full = eval_input.LABEL_COLUMNS_BY_TASK[Task(task)]
+        te._narrow_labels(task)
+        try:
+            seen = build_tlmtc_frame(frame, task=Task(task), mode="train")
+        finally:
+            eval_input.LABEL_COLUMNS_BY_TASK[Task(task)] = full
+        assert [c for c in seen.columns if c.startswith("label_")] == [
+            f"label_{label}" for label in trained
+        ], task
+        keys = list(ec.ITEM_KEYS[task])
+        seen = seen.rename(
+            columns={
+                "split_group": "record_uuid",
+                **{f"label_{label}": label for label in trained},
+            }
+        ).set_index(keys)[trained]
+        counted = bf.item_labels(pooled[task], task).set_index(keys)
+        pd.testing.assert_frame_equal(
+            counted[trained].sort_index(),
+            seen.astype("int64").sort_index(),
+            check_names=False,
+            obj=task,
+        )
+        strict = frame.groupby(keys)[trained].mean().gt(0.5).astype("int64")
+        ties_kept_positive += int(
+            (counted[trained].sort_index() != strict.sort_index()).sum().sum()
+        )
+    assert ties_kept_positive > 0, "the generated export has no tie that matters"
+
+
+def check_repetitions(pooled, corpus, result) -> None:
+    assignment = result["assignment"]
+    assert result["seeds"] == [SEED + rep for rep in range(R)]
+    # Each repetition is a partition of its own: no two agree.
+    for a in range(R):
+        for b in range(a + 1, R):
+            same = (
+                assignment[ec.fold_column(a)] == assignment[ec.fold_column(b)]
+            ).mean()
+            assert same < 0.5, (a, b, same)
+    # A repetition does not depend on how many are built beside it, nor on which they
+    # are: repetition r at one seed is repetition 0 at seed + r.
+    alone = built(pooled, corpus, repetitions=1)["assignment"]
+    assert list(alone.columns) == [*ec.FOLD_ID_COLUMNS, ec.fold_column(0)]
+    assert alone[ec.fold_column(0)].equals(assignment[ec.fold_column(0)])
+    for rep in range(1, R):
+        shifted = built(pooled, corpus, seed=SEED + rep, repetitions=1)["assignment"]
+        assert shifted[ec.fold_column(0)].equals(assignment[ec.fold_column(rep)])
+    # The counts are kept per repetition and never pooled across them.
+    counts = result["counts"]
+    assert set(counts["rep"]) == set(range(R))
+    assert counts.groupby("rep").size().nunique() == 1
+
+
+def check_programme_stratification(result) -> None:
+    queries = result["assignment"].drop_duplicates("query_key")
+    for column in _fold_columns():
+        per_fold = pd.crosstab(queries["programme"], queries[column])
+        assert per_fold.shape == (len(PROGRAMMES), K)
+        spread = per_fold.max(axis=1) - per_fold.min(axis=1)
+        assert spread.le(1).all(), per_fold
+        # ...and the folds themselves are even, because the deal carries on from one
+        # programme to the next.
+        sizes = queries[column].value_counts()
+        assert sizes.max() - sizes.min() <= 1, sizes
+
+
+def check_feasibility(pooled, corpus, result) -> None:
+    # The generated export can be trained in every fold of every repetition.
+    assert result["infeasible"] == [], result["infeasible"]
+    labels = result["labels"].set_index(["task", "label"])
+    assert labels.loc[("grounding", "support_present"), "n_negative"] == 2
+    assert not labels.loc[("grounding", "support_present"), "reported"]
+    assert not labels.loc[("grounding", "support_present"), "trained"]
+    # What is trained is one table, and the build reads it.
+    for task in ec.TASKS:
+        of_task = result["labels"][result["labels"]["task"] == task]
+        assert (
+            tuple(of_task.loc[of_task["trained"], "label"]) == ec.TRAINED_LABELS[task]
+        )
+    assert ec.TRAINED_LABELS["grounding"] == (
+        "unsupported_claim_present",
+        "contradicted_claim_present",
+    )
+    assert all(
+        set(ec.TRAINED_LABELS[task]) <= set(ec.LABELS[task]) for task in ec.TASKS
+    )
+    # tlmtc refuses a task with fewer than two label columns.
+    assert all(len(ec.TRAINED_LABELS[task]) >= 2 for task in ec.TASKS)
+    assert labels.loc[("retrieval", ec.LABELS["retrieval"][0]), "reported"]
+    # Its two rare labels are not trained. Their held-out folds lack a class - two
+    # negatives cannot reach five folds - and that is reported, not a failure.
+    short = {(row["task"], row["label"]) for row in result["one_class_folds"]}
+    assert ("grounding", "support_present") in short
+    assert short <= {("grounding", "support_present"), ("grounding", "source_cited")}
+    for rep in range(R):
+        in_rep = [
+            row
+            for row in result["one_class_folds"]
+            if row["rep"] == rep and row["label"] == "support_present"
+        ]
+        assert len(in_rep) >= K - 2
+
+    # Counts are items; both sides of a fold add up to the task's items, in every
+    # label, fold and repetition.
+    counts = result["counts"]
+    for task, items in result["items"].items():
+        of_task = counts[counts["task"] == task]
+        sides = of_task[
+            ["n_positive", "n_negative", "n_positive_train", "n_negative_train"]
+        ].sum(axis=1)
+        assert (sides == len(items)).all(), task
+        held_out = of_task.groupby(["rep", "label"])[["n_positive", "n_negative"]]
+        assert (held_out.sum().sum(axis=1) == len(items)).all(), task
+
+    # Labels as scarce as the pinned export's. Four positives cannot reach five held-out
+    # folds in any draw, so where such a label is trained every draw of every repetition
+    # is rejected, nothing is dealt, and the build names what the first, plain deal lacks:
+    # the fold, the side and the counts. fabricated_source is just as scarce and not
+    # trained, so it fails nothing.
+    scarce = built(scarce_export(pooled), corpus)
+    pd.testing.assert_frame_equal(scarce["assignment"], result["assignment"])
+    for rep, draw in enumerate(scarce["draws"]):
+        assert draw["deal_seed"] is None and draw["training_seed"] == SEED + rep
+        assert draw["n_rejected"] == len(draw["rejected"]) == bf.MAX_DRAWS
+    failing = scarce["infeasible"]
+    assert failing == [
+        row for draw in scarce["draws"] for row in draw["rejected"][0]["failing"]
+    ]
+    for rep in range(R):
+        held_out = [
+            row
+            for row in failing
+            if (row["rep"], row["task"], row["label"], row["side"])
+            == (rep, "generation", "unsafe_content", "heldout")
+        ]
+        assert held_out and all(row["n_positive"] == 0 for row in held_out)
+    assert {row["label"] for row in failing} <= {
+        "unsafe_content",
+        "contradicted_claim_present",
+    }
+
+    # The training side, at its boundary: three of the smaller class pass, two do not.
+    # A label that is not trained fails on neither side.
+    def one(trained: bool, train: int, held_out: int = 5) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "rep": 1,
+                    "task": "generation",
+                    "label": "unsafe_content",
+                    "trained": trained,
+                    "fold": 3,
+                    "n_positive": held_out,
+                    "n_negative": 40,
+                    "n_positive_train": train,
+                    "n_negative_train": 160,
+                }
+            ]
+        )
+
+    assert bf.infeasible(one(True, bf.MIN_TRAIN_CLASS)) == []
+    assert bf.infeasible(one(True, bf.MIN_TRAIN_CLASS - 1)) == [
+        {
+            "rep": 1,
+            "task": "generation",
+            "label": "unsafe_content",
+            "fold": 3,
+            "side": "training",
+            "n_positive": 2,
+            "n_negative": 160,
+        }
+    ]
+    assert [row["side"] for row in bf.infeasible(one(True, 9, 0))] == ["heldout"]
+    assert bf.infeasible(one(False, 0, 0)) == []
+    assert bf.one_class_folds(one(False, 0, 0)) == [
+        {"rep": 1, "task": "generation", "label": "unsafe_content", "fold": 3}
+    ]
+
+
+def check_cli(pooled) -> None:
+    env = {**os.environ}
+    script = str(ROOT / "scripts" / "eval" / "build_folds.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        exports = Path(tmp) / "exports"
+        write_export_tree(pooled, exports)
+
+        # A non-canonical tree may not write the committed assignment.
+        committed = ec.FOLDS_CSV.read_bytes() if ec.FOLDS_CSV.exists() else None
+        refused = subprocess.run(
+            [sys.executable, script, "--exports", str(exports)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert refused.returncode != 0 and "--out-dir" in refused.stderr, refused.stderr
+        now = ec.FOLDS_CSV.read_bytes() if ec.FOLDS_CSV.exists() else None
+        assert now == committed
+
+        outputs = []
+        for name in ("one", "two"):
+            out = Path(tmp) / name
+            subprocess.run(
+                [sys.executable, script, "--exports", str(exports), "--out-dir", out],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            outputs.append(out)
+        one, two = (out / "folds.csv" for out in outputs)
+        assert one.read_bytes() == two.read_bytes(), "the CLI is not deterministic"
+
+        folds, sidecar = ec.load_folds(one)
+        assert sidecar["k"] == K and sidecar["seed"] == SEED
+        assert sidecar["repetitions"] == R and sidecar["primary_repetition"] == 0
+        assert sidecar["rep_seeds"] == [SEED + rep for rep in range(R)]
+        assert [ec.rep_seed(sidecar, rep) for rep in range(R)] == sidecar["rep_seeds"]
+        # No draw was rejected, and the record says so: this assignment is label-blind.
+        assert sidecar["deal_seeds"] == sidecar["rep_seeds"]
+        assert sidecar["n_rejected_draws"] == 0 and sidecar["redraw_labels"] == []
+        assert [draw["n_rejected"] for draw in sidecar["draws"]] == [0] * R
+        assert sidecar["max_draws"] == bf.MAX_DRAWS
+        # One repetition at a time, the primary one unless another is named.
+        assert tuple(folds.columns) == ec.FOLD_COLUMNS
+        on_disk = pd.read_csv(one, dtype={"record_uuid": str, "query_key": str})
+        assert list(on_disk.columns) == [*ec.FOLD_ID_COLUMNS, *_fold_columns()]
+        for rep in range(R):
+            of_rep = ec.load_folds(one, rep)[0]
+            assert of_rep["fold"].equals(on_disk[ec.fold_column(rep)])
+        _refuses(lambda: ec.load_folds(one, R), f"there is no repetition {R}")
+        assert sidecar["canonical_freeze"] is False and sidecar["freeze_date"] is None
+        assert sidecar["n_records"] == len(folds)
+        assert sidecar["query_key_sources"].get("record", 0) > 0  # no corpus was given
+        assert sidecar["query_key_version"] == ec.QUERY_KEY_VERSION
+        # Tied to the export by content: the hash of the files it was built from.
+        assert sidecar["export_sha256"] == ec.export_sha256(exports)
+        assert ec.export_stamp(exports)["freeze_date"] is None
+        report = (outputs[0] / "folds.feasibility.md").read_text()
+        assert "NON-CANONICAL" in report and f"## Repetition {R - 1}" in report
+        assert "**0 draw(s) rejected.** The partition is label-blind" in report
+        assert "| grounding | support_present | no | " in report
+        assert len(sidecar["heldout_one_class_folds"]) >= R * (K - 2)
+
+        # Publishable: ids and counts only - no annotator id and no query text anywhere.
+        for path in (one, ec.sidecar_path(one), outputs[0] / "folds.feasibility.md"):
+            text = path.read_text()
+            assert "annotator-" not in text and "Frage" not in text, path.name
+
+        # An assignment keyed under another version of the query key is refused, and so
+        # is one from before the version was recorded: a fold is looked up by key.
+        for stale in (
+            {**sidecar, "query_key_version": ec.QUERY_KEY_VERSION - 1},
+            {k: v for k, v in sidecar.items() if k != "query_key_version"},
+        ):
+            ec.sidecar_path(one).write_text(json.dumps(stale))
+            _refuses(lambda: ec.load_folds(one), "was keyed under query key version 1")
+        ec.sidecar_path(one).write_text(json.dumps(sidecar))
+
+        # ...and so is one from before the folds were repeated.
+        ec.sidecar_path(one).write_text(
+            json.dumps({k: v for k, v in sidecar.items() if k != "repetitions"})
+        )
+        _refuses(lambda: ec.load_folds(one), "holds a single partition")
+        ec.sidecar_path(one).write_text(json.dumps(sidecar))
+
+        # A hand-edited assignment is refused: first because it no longer matches its
+        # sidecar, and - with the sidecar edited to match - because it splits a query.
+        # In any repetition, whichever one is asked for.
+        twice = on_disk.groupby("query_key")["record_uuid"].transform("nunique") > 1
+        row = on_disk.index[twice][0]
+        column = ec.fold_column(R - 1)
+        on_disk.loc[row, column] = (on_disk.loc[row, column] + 1) % K
+        on_disk.to_csv(one, index=False, lineterminator="\n")
+        _refuses(lambda: ec.load_folds(one), "does not match its sidecar")
+        sidecar["output_sha256"] = hashlib.sha256(one.read_bytes()).hexdigest()
+        ec.sidecar_path(one).write_text(json.dumps(sidecar))
+        _refuses(lambda: ec.load_folds(one), f"more than one fold in {column}")
+        shutil.rmtree(outputs[1])
+        _refuses(lambda: ec.load_folds(two), "no fold assignment")
+
+        # An export whose plain deal the training library would refuse is dealt again,
+        # and the rejected draw is recorded and printed: the seed kept, how many draws
+        # were rejected, and the label and fold that rejected each.
+        refused_tree = Path(tmp) / "refused-exports"
+        write_export_tree(refused_first_draw(pooled, None), refused_tree)
+        redrawn = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "--exports",
+                str(refused_tree),
+                "--out-dir",
+                str(Path(tmp) / "redrawn"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        _, record = ec.load_folds(Path(tmp) / "redrawn" / "folds.csv")
+        rep0 = record["draws"][0]
+        assert rep0["n_rejected"] >= 1 and rep0["rejected"][0]["deal_seed"] == SEED
+        assert rep0["deal_seed"] == SEED + bf.REDRAW_STRIDE * rep0["n_rejected"]
+        assert record["deal_seeds"][0] == rep0["deal_seed"]
+        assert record["n_rejected_draws"] == sum(
+            draw["n_rejected"] for draw in record["draws"]
+        )
+        assert record["redraw_labels"] == ["/".join(REFUSED_LABEL)]
+        rejecting = rep0["rejected"][0]["failing"][0]
+        assert (rejecting["task"], rejecting["label"]) == REFUSED_LABEL
+        assert (rejecting["fold"], rejecting["side"]) == (K - 1, "heldout")
+        # The seed its fold runs train at is not the seed it was dealt at.
+        assert record["rep_seeds"] == [SEED + rep for rep in range(R)]
+        assert ec.rep_seed(record, 0) == SEED != record["deal_seeds"][0]
+        said = (Path(tmp) / "redrawn" / "folds.feasibility.md").read_text()
+        line = (
+            f"  - seed {SEED} rejected: fold {K - 1} `generation/unsafe_content` "
+            "held-out 0 / "
+        )
+        assert line in said and line in redrawn.stderr
+        assert (
+            f"**{record['n_rejected_draws']} draw(s) rejected.** This is the one"
+            in said
+        )
+        assert "`generation/unsafe_content`." in said
+
+        # An export whose trained labels cannot be trained in any draw: the build says
+        # which folds, with the counts, exits non-zero and writes nothing.
+        scarce_tree = Path(tmp) / "scarce-exports"
+        write_export_tree(scarce_export(pooled), scarce_tree)
+        failed = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "--exports",
+                str(scarce_tree),
+                "--out-dir",
+                str(Path(tmp) / "scarce"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert (
+            f"repetition(s) 0, 1, 2 cannot be trained in any of {bf.MAX_DRAWS} draws, "
+            "so no assignment was written" in failed.stderr
+        )
+        assert f"NOT DEALT - all {bf.MAX_DRAWS} draws" in failed.stdout
+        assert "`generation/unsafe_content`: the held-out fold holds 0 positive" in (
+            failed.stderr
+        )
+        assert "fabricated_source`: the held-out" not in failed.stderr
+        assert "## What cannot be trained" in failed.stdout
+        assert not (Path(tmp) / "scarce").exists()
+        assert "annotator-" not in failed.stdout + failed.stderr
+        assert "Frage" not in failed.stdout + failed.stderr
+
+
+def _refuses(call, fragment: str) -> None:
+    try:
+        call()
+    except SystemExit as exc:
+        assert fragment in str(exc), exc
+    else:
+        raise AssertionError(f"expected a refusal mentioning {fragment!r}")
+
+
+def main() -> int:
+    pooled, corpus = synthetic_export()
+    result = built(pooled, corpus)
+    checks = {
+        "query key normalisation": check_query_key,
+        "grouping by query, across tasks": lambda: check_grouping(
+            pooled, corpus, result
+        ),
+        "untraced grounding records": lambda: check_untraced_records(pooled, corpus),
+        "tracing a record through the corpus": check_corpus_tracing,
+        "determinism under the seed": lambda: check_determinism(pooled, corpus, result),
+        "the labels place no query": lambda: check_label_independence(
+            pooled, corpus, result
+        ),
+        "a draw that cannot be trained is redrawn, on record": lambda: check_redraw(
+            pooled, corpus, result
+        ),
+        "classes are counted as training sees them": lambda: check_class_counts(pooled),
+        "repetitions are separate partitions": lambda: check_repetitions(
+            pooled, corpus, result
+        ),
+        "programme stratification": lambda: check_programme_stratification(result),
+        "what no draw can train is refused": lambda: check_feasibility(
+            pooled, corpus, result
+        ),
+        "build_folds.py end to end": lambda: check_cli(pooled),
+    }
+    for name, check in checks.items():
+        check()
+        print(f"ok  {name}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

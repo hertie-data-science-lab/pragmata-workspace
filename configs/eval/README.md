@@ -8,6 +8,14 @@ Evaluation-stage configs. Mirrors `configs/annotation/`.
   deep-merged underneath it, exactly as `annotation/querygen_specs/_runtime.yaml` composes
   with each spec. See [synthetic evaluators](../../docs/synthetic-evaluators.md).
 
+- `folds/` — the cross-fitting fold assignment, written by `make eval-folds` and absent until
+  it has been built on the pinned freeze: `folds.csv` (one row per annotated record with the
+  key of its query, its programme and its fold in each of the R repetitions), its
+  `.provenance.json` - which records every draw the training library made the build reject -
+  and the feasibility report. A pin in the same sense as `freeze.conf` - every cross-fitted number names it by
+  sha256 - so it is rebuilt only when the freeze moves. See
+  [synthetic evaluators](../../docs/synthetic-evaluators.md#cross-fitting-folds).
+
 **How much of this is validated, exactly.** The merged mapping is passed to
 `pragmata.api.eval.train_evaluator` as keyword arguments, so the two levels behave differently:
 
@@ -31,9 +39,10 @@ means re-running all three tasks. Each is documented beside itself, including th
 were tested and did not help.
 
 Two things deliberately stay out of these files: `base_dir` and `labeled_data_path`, which are
-machine-dependent and passed as overrides, and grounding's label narrowing, which reassigns a
+machine-dependent and passed as overrides, and the labels each task is trained on
+(`TRAINED_LABELS` in `scripts/eval/eval_common.py`), which narrows grounding by reassigning a
 `pragmata` module mapping and has no config field to live in. The narrowing reaches the training
-targets only - the two dropped columns are still required in the staged CSV, because the input
+targets only - the dropped columns are still required in the staged CSV, because the input
 schema was built from that mapping at import time. See `grounding.yaml`'s own header.
 
 **Prediction has workspace glue but deliberately no configs here.** Its two choices - which

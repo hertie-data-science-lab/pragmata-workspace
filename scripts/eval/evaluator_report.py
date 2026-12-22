@@ -204,8 +204,8 @@ def metrics(run_ids: dict[str, str], out_dir: Path | None) -> int:
             run.run_dir / "evaluation" / "label_metrics.json",
             run.run_dir / "data" / "test.parquet",
         ]
-        # Iterated over the run's OWN labels rather than over ec.LABELS[task]: grounding trains
-        # on three of its five, and a row for a label the run never had would be a blank line
+        # Iterated over the run's OWN labels rather than over ec.LABELS[task]: grounding is
+        # trained on fewer than it has, and a row for a label the run never had would be a blank line
         # that reads as a measurement. Which labels are missing is a property of the run and is
         # said in the docs and the sidecar, not implied by empty cells.
         for label, stats in per_label.items():

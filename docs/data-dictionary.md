@@ -244,7 +244,7 @@ Every one of those is a count of test rows and must come out whole; each is chec
 **When a value is blank or a row is absent.**
 
 - **`accuracy` is blank where `pred_prevalence = 0`** - the evaluator never predicts the label positive. It is still determined there (`TP = FP = 0`, so it equals `1 - true_prevalence`) and is left blank deliberately: filled in, it reads as performance when what it measures is the prevalence of the negative class. The `f1`/`precision`/`recall` zeros beside it say what happened. Currently `grounding/contradicted_claim_present`, `grounding/fabricated_source` and `generation/unsafe_content`.
-- **Grounding contributes three labels, not five.** `support_present` and `source_cited` have too few negative items for any split ratio to give `tlmtc` full class support, so they are not trained and have no row here. Their absence is recorded in the `*.provenance.json` as `labels_not_trained` rather than written as blank rows, because a blank row in a metrics table reads as a measurement of zero.
+- **Grounding contributes its trained labels, not all five.** `support_present` and `source_cited` have too few negative items for any split ratio to give `tlmtc` full class support, so they are not trained and have no row here; nor has `fabricated_source` from a run trained since it was dropped as under the reporting floor ([which labels are trained](synthetic-evaluators.md#training)). Their absence is recorded in the `*.provenance.json` as `labels_not_trained` rather than written as blank rows, because a blank row in a metrics table reads as a measurement of zero.
 
 **How to read these numbers** - why `accuracy` is a weak summary on skewed labels, why `n` this small is directional at best, and what the file does and does not describe - is in [Synthetic evaluators](synthetic-evaluators.md#the-evaluator-metrics).
 
@@ -256,7 +256,7 @@ Every one of those is a count of test rows and must come out whole; each is chec
 | Column | Definition |
 |---|---|
 | `task` | `retrieval`, `grounding` or `generation`. |
-| `label` | One of the run's trained labels (grounding: three of five, as above). |
+| `label` | One of the run's trained labels (grounding: fewer than its five, as above). |
 | `prob_bin` | One of ten fixed-width bins over the predicted probability: `[0.0,0.1)`, `[0.1,0.2)`, ... `[0.9,1.0]`. The top bin is closed so a probability of exactly 1.0 has somewhere to go. |
 | `mean_pred` | Mean predicted probability of the rows in this bin. Plot against `frac_true`; a perfectly calibrated model puts every point on the diagonal. |
 | `frac_true` | Fraction of rows in this bin whose held-out label is actually positive. |

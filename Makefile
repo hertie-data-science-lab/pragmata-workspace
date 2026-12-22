@@ -46,6 +46,7 @@
 #   make eval-train-inputs                 # pool the frozen export -> data/eval-inputs/training/
 #   make eval-train-seqlen                 # diagnostic: sequence-length truncation per task
 #   make eval-train TASK=retrieval         # train one evaluator (grounding is 2+ hours)
+#   make eval-folds                        # the cross-fitting folds -> configs/eval/folds/
 # See docs/synthetic-evaluators.md for the per-task config and what was tried and rejected.
 #
 # Eval prediction (applying the trained evaluators: prediction runs on the GPU host in the same
@@ -112,7 +113,7 @@ PIPELINE_ARGS := $(if $(ONLY),--only $(ONLY),) $(if $(FROM),--from $(FROM),) \
         annotation-report-plots \
         eval-deliverables eval-annotation-tables eval-retrieval-manifest \
         eval-score-human eval-catalog \
-        eval-train-inputs eval-train-seqlen eval-train \
+        eval-train-inputs eval-train-seqlen eval-train eval-folds \
         eval-predict-inputs eval-predict eval-score-synthetic \
         eval-model-metrics eval-model-calibration \
         transfer-push transfer-pull transfer-verify \
@@ -237,6 +238,18 @@ eval-train: ## Eval training: train one evaluator -> data/eval/train_outputs/<ru
 	@case "$(TASK)" in retrieval|grounding|generation) ;; *) \
 	  echo "usage: make eval-train TASK=retrieval|grounding|generation"; exit 2 ;; esac
 	$(PY) scripts/eval/train_evaluators.py train $(TASK) $(if $(THRESHOLD_TYPE),--threshold-type $(THRESHOLD_TYPE),)
+
+# Not a per-run step: the assignment is built once on the pinned freeze and committed, and
+# every cross-fitted number names it by hash. REPS partitions into K folds (default 3 x 5),
+# label-blind random and redrawn only where the training library would refuse a fold, each
+# rejected draw on record; it exits non-zero and writes nothing if a trained label leaves
+# every draw of a repetition untrainable. A non-canonical EXPORTS= tree must write
+# somewhere else (OUT=), so a scratch assignment cannot land in configs/ and be committed.
+eval-folds: ## Eval training: build the cross-fitting folds, label-blind random and repeated, one per query -> configs/eval/folds/ (K= REPS= SEED=; EXPORTS= CORPUS_DIR= to override the source, OUT= required with EXPORTS=)
+	$(PY) scripts/eval/build_folds.py $(if $(EXPORTS),--exports $(EXPORTS),) \
+	  $(if $(CORPUS_DIR),--corpus-dir $(CORPUS_DIR),) \
+	  $(if $(K),--k $(K),) $(if $(REPS),--repetitions $(REPS),) \
+	  $(if $(SEED),--seed $(SEED),) $(EVAL_ARGS)
 
 # --- eval prediction (applying the evaluators; see docs/synthetic-evaluators.md) ---
 #
