@@ -65,34 +65,80 @@ def stand_in_guidelines(directory: Path) -> dict:
 
 
 def check_configs() -> None:
-    for name in ("vllm-open-weights", "hosted"):
+    names = jp.judge_names()
+    assert names == ["hosted-a", "hosted-b", "open-large", "open-mid"], names
+    reference = yaml.safe_load(jp.REFERENCE.read_text())
+    assert (
+        reference["few_shot"],
+        reference["reasoning"],
+        reference["full_record"],
+    ) == (False, False, False), (
+        "the reference is zero-shot, direct, primary content only"
+    )
+    for name in names:
         config = jp.load_judge_config(name)
-        assert config.name == name
+        assert config.name == name and config.variants == []
+        assert jp.judge_id(config) == f"judge-{name}-reference"
         assert config.model.startswith(jp.PLACEHOLDER_PREFIX), (
             "committed model ids stay placeholders until confirmed"
         )
-        assert jp.judge_id(config) == f"judge-{name}-zeroshot-direct"
-        assert jp.judge_id(config, full_record=True).endswith("-fullrecord")
-    assert jp.load_judge_config("vllm-open-weights").logprobs is True
+        # What judges are compared on is the reference's, not restated per judge.
+        own = yaml.safe_load((jp.JUDGE_CONFIGS / f"{name}.yaml").read_text())
+        for key in ("few_shot", "reasoning", "full_record", "show_constraints", "seed"):
+            assert key not in own, f"{name}.yaml restates {key}"
+            assert getattr(config, key) == reference[key]
+    assert jp.load_judge_config("open-mid").logprobs is True
+    assert jp.load_judge_config("hosted-a").logprobs is False
 
-    with tempfile.TemporaryDirectory() as tmp:
-        values = yaml.safe_load((jp.JUDGE_CONFIGS / "hosted.yaml").read_text())
-        variant = Path(tmp) / "variant.yaml"
-        variant.write_text(
-            yaml.safe_dump({**values, "few_shot": True, "reasoning": True})
-        )
-        assert jp.judge_id(jp.load_judge_config(str(variant))) == (
-            "judge-variant-fewshot-reasoning"
-        )
-        typo = Path(tmp) / "typo.yaml"
-        typo.write_text(yaml.safe_dump({**values, "temprature": 0}))
+    # A variant changes one thing, for any judge, and the id says which.
+    variants = yaml.safe_load(jp.VARIANTS.read_text())
+    base = jp.load_judge_config("open-mid")
+    for variant, changes in variants.items():
+        for name in names:
+            config = jp.load_judge_config(name, [variant])
+            assert jp.judge_id(config) == f"judge-{name}-{variant}"
+            plain = jp.load_judge_config(name)
+            differing = {
+                k for k in jp.CONFIG_KEYS if config.values[k] != plain.values[k]
+            }
+            assert differing == set(changes), (name, variant, differing)
+        assert jp.load_judge_config("open-mid", [variant]).sha256 != base.sha256
+    both = jp.load_judge_config("hosted-a", ["reasoning", "few-shot"])
+    assert both.variants == ["few-shot", "reasoning"], (
+        "ids must not depend on CLI order"
+    )
+    assert jp.judge_id(both) == "judge-hosted-a-few-shot-reasoning"
+    assert both.few_shot and both.reasoning and not both.full_record
+
+    def refused(call, needle: str) -> None:
         try:
-            jp.load_judge_config(str(typo))
+            call()
         except SystemExit as exc:
-            assert "temprature" in str(exc)
+            assert needle in str(exc), exc
         else:
-            raise AssertionError("an unknown config key must be refused")
-    print("ok  configs: both load, ids name the variant, unknown keys are refused")
+            raise AssertionError(f"expected a refusal mentioning {needle!r}")
+
+    refused(lambda: jp.load_judge_config("open-mid", ["fewshot"]), "fewshot")
+    refused(lambda: jp.load_judge_config("no-such-judge"), "open-mid")
+    with tempfile.TemporaryDirectory() as tmp:
+        typo = Path(tmp) / "typo.yaml"
+        typo.write_text(
+            "model: m\nserving: s\nbase_url_env: A\napi_key_env: B\ntemprature: 0\n"
+        )
+        refused(lambda: jp.load_judge_config(str(typo)), "temprature")
+        short = Path(tmp) / "short.yaml"
+        short.write_text("model: m\n")
+        refused(lambda: jp.load_judge_config(str(short)), "base_url_env")
+        clash = Path(tmp) / "_variants.yaml"
+        clash.write_text("a: {max_tokens: 1}\nb: {max_tokens: 2}\n")
+        committed, jp.VARIANTS = jp.VARIANTS, clash
+        try:
+            refused(lambda: jp.load_judge_config("open-mid", ["a", "b"]), "max_tokens")
+        finally:
+            jp.VARIANTS = committed
+    print(
+        "ok  configs: one reference, one file per judge, variants compose and name the id"
+    )
 
 
 def check_ui_catalog(ui) -> None:
@@ -140,7 +186,11 @@ def build(task, config, ui, scaffold, guidelines, programmes, **kwargs) -> str:
 
 
 def check_prompt(ui, scaffold, guidelines, programmes) -> None:
-    config = jp.load_judge_config("vllm-open-weights")
+    config = jp.load_judge_config("open-mid")
+
+    def variant(name: str):
+        return jp.load_judge_config("open-mid", [name])
+
     for task in ec.TASKS:
         prompt = build(task, config, ui, scaffold, guidelines, programmes)
 
@@ -161,9 +211,7 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
         # What the judge is not shown: the generated answer, for retrieval's main mode only.
         mention = scaffold["not_shown"]["generated_answer"]
         assert (mention in prompt) == (task == "retrieval"), task
-        full = build(
-            task, config, ui, scaffold, guidelines, programmes, full_record=True
-        )
+        full = build(task, variant("full-record"), ui, scaffold, guidelines, programmes)
         assert mention not in full
         assert (
             ui.fields[task][jp.SUPPORTING_FIELD[task]]
@@ -175,9 +223,9 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
         assert has_hints == bool(ui.constraints[task]), task
         for constraint in ui.constraints[task]:
             assert constraint["message"] in prompt
-        config.show_constraints = False
-        quiet = build(task, config, ui, scaffold, guidelines, programmes)
-        config.show_constraints = True
+        quiet = build(
+            task, variant("no-constraints"), ui, scaffold, guidelines, programmes
+        )
         assert f"# {scaffold['headings']['constraints']}" not in quiet
         assert all(c["message"] not in quiet for c in ui.constraints[task])
 
@@ -189,11 +237,9 @@ def check_prompt(ui, scaffold, guidelines, programmes) -> None:
         assert list(schema["properties"]) == [jp.REASONING_FIELD, *ec.LABELS[task]]
         assert schema["properties"][ec.LABELS[task][0]]["enum"] == [ui.yes, ui.no]
         assert jp.REASONING_FIELD not in prompt
-        config.reasoning = True
         assert jp.REASONING_FIELD in build(
-            task, config, ui, scaffold, guidelines, programmes
+            task, variant("reasoning"), ui, scaffold, guidelines, programmes
         )
-        config.reasoning = False
 
         check_nothing_of_our_own(task, prompt, ui, scaffold, guidelines)
     print(
@@ -241,7 +287,7 @@ def check_nothing_of_our_own(task, prompt, ui, scaffold, guidelines) -> None:
 
 def check_real_guidelines(directory: Path, ui, scaffold, programmes) -> None:
     guidelines = jp.load_guidelines(directory)
-    config = jp.load_judge_config("vllm-open-weights")
+    config = jp.load_judge_config("open-mid")
     for task in ec.TASKS:
         prompt = build(task, config, ui, scaffold, guidelines, programmes)
         for key, name in jp.GUIDELINE_FILES.items():
@@ -324,7 +370,7 @@ def check_few_shot(ui, scaffold, guidelines, programmes) -> None:
             examples = jp.few_shot_examples("generation", exports)
             assert [e["key"] for e in examples] == [("u1",)]
             assert examples[0]["labels"]["helpful"] == 1
-            config = jp.load_judge_config("vllm-open-weights")
+            config = jp.load_judge_config("open-mid")
             prompt = build(
                 "generation",
                 config,
@@ -402,7 +448,7 @@ def main() -> int:
     if args.show:
         if not have_real:
             raise SystemExit(f"no annotator documents under {args.guidelines_dir}")
-        config = jp.load_judge_config("vllm-open-weights")
+        config = jp.load_judge_config("open-mid")
         guidelines = jp.load_guidelines(args.guidelines_dir)
         print("=== SYSTEM ===")
         print(build(args.show, config, ui, scaffold, guidelines, programmes))

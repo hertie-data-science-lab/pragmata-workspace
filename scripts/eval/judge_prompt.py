@@ -39,6 +39,8 @@ import eval_common as ec
 import workspace as ws
 
 JUDGE_CONFIGS = ws.ROOT / "configs" / "eval" / "judge"
+REFERENCE = JUDGE_CONFIGS / "_reference.yaml"
+VARIANTS = JUDGE_CONFIGS / "_variants.yaml"
 SCAFFOLD = JUDGE_CONFIGS / "prompt.de.yaml"
 FEW_SHOT_IDS = JUDGE_CONFIGS / "few_shot_ids.yaml"
 
@@ -59,14 +61,16 @@ SUPPORTING_FIELD = {
 # The free-text field the reasoning variant's answer object starts with.
 REASONING_FIELD = "begruendung"
 
-# Every key a judge config must carry, and no other: these files are pins, so a typo has to
-# fail rather than silently fall back to a default nobody chose.
+# Every key a merged judge config must carry, and no other: these files are pins, so a typo
+# has to fail rather than silently fall back to a default nobody chose.
 CONFIG_KEYS = (
     "model",
+    "serving",
     "base_url_env",
     "api_key_env",
     "few_shot",
     "reasoning",
+    "full_record",
     "show_constraints",
     "temperature",
     "seed",
@@ -94,12 +98,38 @@ def shown(path: Path) -> str:
 # --- judge configs ------------------------------------------------------------------------
 
 
-def load_judge_config(judge: str) -> SimpleNamespace:
-    """One judge config, by name under configs/eval/judge/ or by path to a YAML file.
+def _read_yaml(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
-    Returns the file's keys as attributes, plus `name` (the file stem), `path` and `sha256`.
-    The key set is checked exactly; the values are the endpoint's business and are checked
-    only where this workspace branches on them.
+
+def judge_names() -> list[str]:
+    """The judges configs/eval/judge/ defines: one YAML each, shared files excluded."""
+    return sorted(
+        p.stem
+        for p in JUDGE_CONFIGS.glob("*.yaml")
+        if not p.name.startswith("_") and p not in (SCAFFOLD, FEW_SHOT_IDS)
+    )
+
+
+def load_judge_config(
+    judge: str, variants: list[str] | tuple[str, ...] = ()
+) -> SimpleNamespace:
+    """One judge's configuration: the shared reference, its own file, then the variants.
+
+    Several judges are reported side by side, so they share one reference configuration
+    (`_reference.yaml`: zero-shot, primary content only, reasoning off) and a per-judge file
+    adds only what names the model and its endpoint. A variant (`_variants.yaml`) then
+    changes one thing on top and applies to any judge. `judge` is a name under
+    configs/eval/judge/ or a path to a YAML file.
+
+    Returns the merged keys as attributes, plus `name` (the judge file's stem), `variants`
+    (those applied, in `_variants.yaml`'s order whatever order they were asked for in),
+    `values` (the merged mapping), `sha256` (of that mapping - what a run's behaviour
+    depends on) and `files` (each contributing file with its own sha256).
+
+    The merged key set is checked exactly, and no layer may introduce a key the reference
+    does not know. The values are the endpoint's business and are checked only where this
+    workspace branches on them.
     """
     path = (
         Path(judge)
@@ -107,49 +137,72 @@ def load_judge_config(judge: str) -> SimpleNamespace:
         else JUDGE_CONFIGS / f"{judge}.yaml"
     )
     if not path.is_file():
-        available = sorted(
-            p.stem
-            for p in JUDGE_CONFIGS.glob("*.yaml")
-            if p not in (SCAFFOLD, FEW_SHOT_IDS)
-        )
         raise SystemExit(
-            f"no judge config at {shown(path)}.\n  Available: {', '.join(available)}"
+            f"no judge config at {shown(path)}.\n"
+            f"  Available: {', '.join(judge_names())}"
         )
-    values = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    defined = _read_yaml(VARIANTS)
+    unknown = [v for v in variants if v not in defined]
+    if unknown:
+        raise SystemExit(
+            f"no variant named {', '.join(unknown)} in {shown(VARIANTS)}.\n"
+            f"  Available: {', '.join(defined)}"
+        )
+    applied = [name for name in defined if name in variants]
+
+    values = _read_yaml(REFERENCE)
+    layers = [(path, _read_yaml(path))]
+    layers += [(VARIANTS, defined[name]) for name in applied]
+    set_by: dict[str, str] = {}
+    for position, (source, layer) in enumerate(layers):
+        stray = [k for k in layer if k not in CONFIG_KEYS]
+        if stray:
+            raise SystemExit(
+                f"{shown(source)} sets unknown judge config key(s): {', '.join(stray)}"
+            )
+        for key, value in layer.items():
+            # Two variants changing the same thing differently do not compose: the result
+            # would depend on which was named last.
+            if position and key in set_by and values[key] != value:
+                raise SystemExit(
+                    f"variants {set_by[key]} and {applied[position - 1]} both set {key}, "
+                    "to different values - they cannot be combined."
+                )
+            if position:
+                set_by[key] = applied[position - 1]
+            values[key] = value
     missing = [k for k in CONFIG_KEYS if k not in values]
-    unknown = [k for k in values if k not in CONFIG_KEYS]
-    if missing or unknown:
+    if missing:
         raise SystemExit(
-            f"{shown(path)} is not a judge config:\n"
-            f"  missing key(s): {', '.join(missing) or 'none'}\n"
-            f"  unknown key(s): {', '.join(unknown) or 'none'}"
+            f"{shown(path)} over {shown(REFERENCE)} leaves judge config key(s) unset: "
+            f"{', '.join(missing)}"
         )
-    for key in ("few_shot", "reasoning", "show_constraints", "logprobs"):
+    for key in ("few_shot", "reasoning", "full_record", "show_constraints", "logprobs"):
         if not isinstance(values[key], bool):
             raise SystemExit(f"{shown(path)}: {key} must be true or false")
     if not isinstance(values["extra_body"], dict):
         raise SystemExit(f"{shown(path)}: extra_body must be a mapping")
+    values = {key: values[key] for key in CONFIG_KEYS}
     return SimpleNamespace(
-        name=path.stem, path=path, sha256=ws.sha256_file(path), **values
+        name=path.stem,
+        variants=applied,
+        values=values,
+        sha256=sha256_text(json.dumps(values, sort_keys=True, ensure_ascii=False)),
+        files=[
+            {"path": shown(p), "sha256": ws.sha256_file(p)}
+            for p in (REFERENCE, path, VARIANTS)
+        ],
+        **values,
     )
 
 
-def judge_id(config: SimpleNamespace, *, full_record: bool = False) -> str:
-    """The id a judge variant's output is filed under: config name plus what was switched.
+def judge_id(config: SimpleNamespace) -> str:
+    """The id a judge run's output is filed under: the judge, then the variants applied.
 
-    The switches are spelled out rather than left to the file name because a config is
-    edited in place more easily than it is copied, and two variants filed under one name is
-    how a published number ends up describing a prompt nobody can identify.
+    `judge-<name>-reference` is the shared reference configuration; anything else names
+    what was changed, so two variants of one judge can never be filed under one name.
     """
-    parts = [
-        "judge",
-        config.name,
-        "fewshot" if config.few_shot else "zeroshot",
-        "reasoning" if config.reasoning else "direct",
-    ]
-    if full_record:
-        parts.append("fullrecord")
-    return "-".join(parts)
+    return "-".join(["judge", config.name, *(config.variants or ["reference"])])
 
 
 # --- the three sources the prompt is assembled from ---------------------------------------
@@ -364,7 +417,6 @@ def system_prompt(
     guidelines: dict[str, SimpleNamespace],
     programmes: dict[str, str],
     *,
-    full_record: bool = False,
     examples: list[dict] | None = None,
 ) -> str:
     """The system prompt for one task and variant - identical for every item of a run.
@@ -421,7 +473,7 @@ def system_prompt(
     primary = " und ".join(f"„{fields[name]}“" for name in ec.TEXT_COLUMNS[task])
     described = [_fill(scaffold["input_main"], primary_fields=primary)]
     not_shown = [scaffold["not_shown"]["figures"], scaffold["not_shown"]["meeting"]]
-    if full_record:
+    if config.full_record:
         described.append(
             _fill(
                 scaffold["input_supporting"],
