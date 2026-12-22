@@ -219,6 +219,35 @@ def record_queries(
     )
 
 
+def query_text_agreement(
+    pooled: dict[str, pd.DataFrame], corpus: dict[str, str]
+) -> dict[str, int]:
+    """Counts: does a record's query read the same in the export and in the corpus?
+
+    The folds mix the two sources: an annotated record is keyed by its EXPORT text where
+    the export has one, and by its corpus text where it does not. That is one question,
+    one fold, only if the two texts of a record give the same key - which `record_uuid`
+    being a content hash over the query suggests and nothing enforces: an export is a
+    round trip through Argilla and a CSV.
+
+    For the records that have both: how many differ as raw text, and how many differ
+    under the key. The first is expected to be small and harmless; the second is a
+    question that can sit in two folds, and should be zero.
+    """
+    text = pd.concat(
+        [pooled[task][["record_uuid", "query"]] for task in ("retrieval", "generation")]
+    ).drop_duplicates()
+    both = text[text["record_uuid"].isin(corpus.keys())]
+    corpus_text = both["record_uuid"].map(corpus)
+    raw = both["query"] != corpus_text
+    keyed = both["query"].map(ec.query_key) != corpus_text.map(ec.query_key)
+    return {
+        "n_records_in_export_and_corpus": int(both["record_uuid"].nunique()),
+        "n_records_raw_text_differs": int(both.loc[raw, "record_uuid"].nunique()),
+        "n_records_query_key_differs": int(both.loc[keyed, "record_uuid"].nunique()),
+    }
+
+
 def assign_folds(programme: pd.Series, k: int, seed: int) -> pd.Series:
     """Deal queries into ``k`` folds at random, evenly within each programme.
 
@@ -683,15 +712,25 @@ def main() -> int:
 
     pooled = ec.pool_submitted(exports)
 
-    # The corpus is read only when the export leaves a record untraced, and never guessed at
-    # for a non-canonical tree: the default corpus belongs to the pinned freeze.
-    records = record_queries(pooled)
+    # The corpus traces the grounding records the export cannot, and is what the export's
+    # own query text is checked against. It is never guessed at for a non-canonical tree:
+    # the default corpus belongs to the pinned freeze.
     corpus_dir = None
-    if (records["key_source"] == "record").any() and (
-        canonical or args.corpus_dir is not None
-    ):
+    corpus: dict[str, str] = {}
+    if canonical or args.corpus_dir is not None:
         corpus_dir = ec.resolve_corpus_dir(args.corpus_dir)
-        records = record_queries(pooled, corpus_queries(corpus_dir))
+        corpus = corpus_queries(corpus_dir)
+    records = record_queries(pooled, corpus)
+    agreement = query_text_agreement(pooled, corpus)
+    if agreement["n_records_query_key_differs"]:
+        print(
+            f"WARNING: {agreement['n_records_query_key_differs']} record(s) have a query "
+            "that keys differently in the export and in the corpus.\n  Such a question "
+            "can be dealt into two folds, depending on which text a record is keyed by. "
+            "Run\n  `make eval-audit-queries` and resolve it before training on these "
+            "folds.",
+            file=sys.stderr,
+        )
 
     built = build(
         pooled, records, k=args.k, seed=args.seed, repetitions=args.repetitions
@@ -761,7 +800,7 @@ def main() -> int:
         script="scripts/eval/build_folds.py",
         inputs=inputs,
         # ec.export_stamp: the pinned date for the pinned freeze only, and the hash of
-        # the export files themselves.
+        # the export files themselves - which is what staging compares, not the date.
         **ec.export_stamp(exports),
         k=args.k,
         seed=args.seed,
@@ -804,6 +843,8 @@ def main() -> int:
             for rep in range(args.repetitions)
         },
         query_key_sources=key_sources,
+        # Export text against corpus text, for the records that have both.
+        query_text_agreement=agreement,
         min_train_class=MIN_TRAIN_CLASS,
         reporting_floor=REPORTING_FLOOR,
         labels=built["labels"].to_dict(orient="records"),
