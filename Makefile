@@ -53,6 +53,7 @@
 #   make eval-predict-inputs POPULATION=annotated       # -> data/eval-inputs/predict/annotated/
 #   make eval-predict TASK=retrieval POPULATION=annotated RUN_ID=<id>
 #   make eval-score-synthetic POPULATION=annotated      # -> synthetic_metric_estimates.*.csv
+#   make eval-dsl PREDICTION_IDS="<dir> ..."            # -> dsl_metric_estimates.csv, dsl_balance.csv
 #   make eval-model-metrics                             # -> evaluator_metrics.csv
 #   make eval-model-calibration                         # -> evaluator_calibration.csv (GPU)
 # See docs/synthetic-evaluators.md for the populations, the run order and the output layout.
@@ -113,7 +114,7 @@ PIPELINE_ARGS := $(if $(ONLY),--only $(ONLY),) $(if $(FROM),--from $(FROM),) \
         eval-deliverables eval-annotation-tables eval-retrieval-manifest \
         eval-score-human eval-catalog \
         eval-train-inputs eval-train-seqlen eval-train \
-        eval-predict-inputs eval-predict eval-score-synthetic \
+        eval-predict-inputs eval-predict eval-score-synthetic eval-dsl \
         eval-model-metrics eval-model-calibration \
         transfer-push transfer-pull transfer-verify \
         repro-pin repro-verify repro-reproduce venv-setup docs-check help
@@ -269,6 +270,15 @@ eval-predict: ## Eval prediction: one evaluator over one population -> data/eval
 eval-score-synthetic: ## Eval prediction: score one predicted population -> synthetic_metric_estimates.<population>.csv (POPULATION=annotated|corpus, default annotated)
 	$(PY) scripts/eval/score_synthetic_predictions.py \
 	  --population $(if $(POPULATION),$(POPULATION),annotated) $(EVAL_ARGS)
+
+# Not part of eval-deliverables: it needs a corpus prediction per task, and which surrogates
+# it corrects is a choice (PREDICTION_IDS) rather than a property of the box. Left unset it
+# takes every corpus prediction on disk, which is right for a scratch run only.
+eval-dsl: ## Eval prediction: correct the corpus predictions with the human labels (DSL) -> dsl_metric_estimates.csv, dsl_balance.csv (PREDICTION_IDS="<dir> ...", EXCLUDE=<ids file>, FOLDS=<folds csv>; CPU box)
+	$(PY) scripts/eval/dsl_estimates.py $(EVAL_ARGS) \
+	  $(foreach id,$(PREDICTION_IDS),--prediction-id $(id)) \
+	  $(if $(EXCLUDE),--exclude $(EXCLUDE),) \
+	  $(if $(FOLDS),--folds $(FOLDS),)
 
 # These two were one target behind PART=, which hid the fact that only one of them needs a
 # GPU. Split so the prerequisite is visible in the target name, as it is everywhere else.
