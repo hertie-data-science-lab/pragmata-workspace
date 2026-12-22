@@ -84,7 +84,7 @@ make help                      # list every target
 
 > **[IMPLEMENTATION GUIDE](docs/IMPLEMENTATION-GUIDE.md)** - the end-to-end handover walkthrough: produce, annotate and evaluate a new dataset from a fresh machine/RAG system. Everything below is reference detail it cross-references.
 
-- [Annotation pipeline](docs/annotation.md) - build flow, orchestrator, logging/reporting, backup/restore.
+- [Annotation pipeline](docs/annotation.md) - build flow, orchestrator, logging/reporting, annotator guidelines, backup/restore.
 - [Report deliverables](docs/report-deliverables.md) - the report deliverables, the three pins behind every number, the `data/eval/` ownership rule, and the runbook for cutting a new freeze.
 - [Synthetic evaluators](docs/synthetic-evaluators.md) - training the evaluators and applying them: the GPU environment, the recommended config per task, the two predicted populations, and what their numbers may and may not be read as.
 - [Data dictionary](docs/data-dictionary.md) - the vocabulary (response / record / item / panel / query group), every column of every delivered CSV, and the caveats on reading them. Injected into each deliverable by hash.
