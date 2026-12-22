@@ -614,7 +614,14 @@ def system_prompt(
         for number, example in enumerate(examples, start=1):
             rendered.append(
                 f"## {_fill(scaffold['example_title'], number=str(number))}\n\n"
-                + render_item(task, example["row"], ui, scaffold, programmes)
+                + render_item(
+                    task,
+                    example["row"],
+                    ui,
+                    scaffold,
+                    programmes,
+                    full_record=config.full_record,
+                )
                 + f"\n\n{scaffold['example_answers']}\n"
                 + render_answers(task, example["labels"], ui)
             )

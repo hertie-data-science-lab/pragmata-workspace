@@ -215,7 +215,7 @@ Points 3 and 4 are the scaffold in `prompt.de.yaml`. **It carries no label defin
 
 **Reasoning** (variant `reasoning`) puts a free-text field first in the answer object - before the single label of each request, or before all of them under `joint` - so the model writes its reasoning before it commits to a label. That is portable across endpoints. A model's *native* thinking mode is a different thing and is set per judge through `extra_body`, because the argument that controls it differs by model.
 
-**Full record** (variant `full-record`) adds each task's supporting field, the one the UI offered collapsed. The staged CSVs do not carry those fields, so the variant refuses to run until they are staged.
+**Full record** (variant `full-record`) adds each task's supporting field, the one the UI offered collapsed - the generated answer for retrieval, the query for grounding, the context set for generation - under its UI label and marked as supporting context. Neither the annotation export nor a task's own staged CSV carries that field. The staged **`corpus` population** does, one task over, because it is built from the curated records that hold query, answer and context set together: the field is joined from it by `record_uuid`, which pragmata derives from exactly those contents, so a match is itself the evidence that the field belongs to the item. It therefore needs `make eval-predict-inputs POPULATION=corpus` to have run, for either population, and reads that CSV through the same freshness guard. An item with no corpus record stops the run rather than being judged without the field. Combined with `few-shot`, the examples get their supporting field the same way.
 
 ### Answers and scores
 
@@ -275,6 +275,7 @@ Two live runs exist, on trial models behind vLLM 0.35.0, both with all labels in
 - **The reference mode on a live endpoint.** One label per request has run against the mock only. Whether the server's prefix cache in fact serves the shared prefix shows in its own metrics, not here.
 
 - **Other tokenisers and servers.** The extractor finds each answer in the text the returned tokens spell rather than assuming a tokenisation, but one model's layout is one model's. On any new judge, read the run's counts first: `label_probabilities_unreadable_by_reason` should be near empty, and `n_probability_label_disagreements` near zero with a small margin.
+- **Whether the full-record join covers the annotated population.** It was exercised on made-up records only, since the curated corpus was not available. Every annotated item should have a corpus record under the same `record_uuid`; if the curated files changed after the annotation import, some will not, and the run says how many.
 - **Whether each hosted endpoint accepts the request as sent** - `response_format` with a JSON schema, `seed`, and for a hosted reasoning model an explicit `temperature`.
 - **Token counts and cost.** The dry run's totals use a general-purpose vocabulary, not the judge's own.
 

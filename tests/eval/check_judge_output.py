@@ -5,7 +5,7 @@
 
 Runs the judge against the local mock for all three tasks into a scratch data tree, checks
 the directory it files - one row per item whether the labels were asked one per request
-(the reference) or all in one (`joint`) - and then
+(the reference) or all in one (`joint`), and the full-record variant's join - and then
 scores it with `score_synthetic_predictions.py --judge`, i.e. `pragmata eval score
 --prediction-id` at the eval pin. Grounding must come out scored:
 a judge answers all five labels, so the `evaluator_labels_incomplete` path does not apply.
@@ -274,6 +274,94 @@ def check_other_cases(tmp: Path, guidelines_dir: Path) -> None:
     )
 
 
+def check_full_record(tmp: Path, guidelines_dir: Path) -> None:
+    """The supporting field is joined from the staged corpus population by record_uuid."""
+    refuse = client_checks.refused
+    refuse(
+        lambda: judge(
+            tmp, guidelines_dir, "grounding", "mock-logprobs", ["full-record"]
+        ),
+        "POPULATION=corpus",
+    )
+    # A corpus population holding the same made-up records, plus one that was never
+    # annotated - the lookup is by identity, not by position.
+    for task in ("grounding", "generation"):
+        frame = client_checks.staged_fixture(task)
+        extra = frame.iloc[[0]].assign(record_uuid="uuid-unannotated")
+        pe.write_staged(
+            pe.PREDICT_INPUTS / "corpus" / f"{task}.csv",
+            pd.concat([extra, frame.iloc[::-1]]),
+            {"task": task, "population": "corpus"},
+        )
+    expected = {
+        "retrieval": ("Generierte Antwort", "Erfundene Antwort {q} mit Verweis [1]."),
+        "grounding": ("Anfrage", "Erfundene Anfrage {q}: Was sagt die Studie {q}?"),
+        "generation": ("Kontextsammlung", "[1] Erfundener Kontext {q}."),
+    }
+    scaffold = jp.load_scaffold()
+    for task, (label, text) in expected.items():
+        run, _results, _summary, directory = judge(
+            tmp, guidelines_dir, task, "mock-logprobs", ["full-record"]
+        )
+        assert directory.name == f"judge-mock-logprobs-full-record-{task}-{POPULATION}"
+        for row, message in zip(run.frame.to_dict("records"), run.messages):
+            q = row["record_uuid"].removeprefix("uuid-")
+            field = (
+                f'<feld name="{label}" rolle="{scaffold["supporting_role"]}">\n'
+                f"{text.format(q=q)}\n</feld>"
+            )
+            assert message.endswith(field), (task, message)
+        # Shown to the judge, not filed: the prediction keeps the staged population's columns.
+        reference = (
+            ec.PREDICTION_OUTPUTS / f"judge-mock-logprobs-reference-{task}-{POPULATION}"
+        )
+        for name in ("predictions.csv", "probabilities.csv"):
+            assert list(pd.read_csv(directory / name).columns) == list(
+                pd.read_csv(reference / name).columns
+            )
+        record = json.loads(
+            (directory / "predict_provenance.workspace.json").read_text()
+        )
+        source_task, _column = je.SUPPORTING_SOURCE[task]
+        source = pe.PREDICT_INPUTS / "corpus" / f"{source_task}.csv"
+        assert record["supporting"]["field"] == jp.SUPPORTING_FIELD[task]
+        assert record["supporting"]["sha256"] == ws.sha256_file(source)
+        assert jp.shown(source) in [i["path"] for i in record["inputs"]]
+        assert record["judge_config"]["values"]["full_record"] is True
+
+    # With few-shot, the example carries its supporting field too.
+    committed, jp.FEW_SHOT_IDS = jp.FEW_SHOT_IDS, tmp / "few_shot_ids.yaml"
+    try:
+        run, *_ = judge(
+            tmp,
+            guidelines_dir,
+            "generation",
+            "mock-logprobs",
+            ["few-shot", "full-record"],
+        )
+    finally:
+        jp.FEW_SHOT_IDS = committed
+    examples = run.system.split(f"# {scaffold['headings']['examples']}")[1]
+    assert "[1] Erfundener Kontext 0." in examples and len(run.frame) == 5
+
+    # An item without a corpus record stops the run; it is not judged on less.
+    frame = client_checks.staged_fixture("grounding")
+    pe.write_staged(
+        pe.PREDICT_INPUTS / "corpus" / "grounding.csv",
+        frame[frame["record_uuid"] != "uuid-3"],
+        {"task": "grounding", "population": "corpus"},
+    )
+    refuse(
+        lambda: judge(
+            tmp, guidelines_dir, "generation", "mock-logprobs", ["full-record"]
+        ),
+        "1 of 6 generation item(s)",
+    )
+    print(
+        "ok  full record: supporting field joined by record_uuid, marked, never filed"
+    )
+
+
 def check_joint(tmp: Path, guidelines_dir: Path) -> None:
     """All labels in one request files the same one-row-per-item layout as the reference."""
     for task in ec.TASKS:
@@ -400,6 +488,7 @@ def main() -> int:
 
         check_layout(tmp, guidelines_dir)
         check_other_cases(tmp, guidelines_dir)
+        check_full_record(tmp, guidelines_dir)
         check_joint(tmp, guidelines_dir)
         if os.environ.get("PRAGMATA_EVAL_SRC"):
             check_scoring(tmp)
